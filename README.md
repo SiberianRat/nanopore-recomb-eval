@@ -62,13 +62,43 @@ For core-only reads, design mode can determine the strand from directional refer
 recomb-eval --mode design --fastq reads.fastq.gz --design targets.fasta --split-points 100,200,300,400,500 --out-dir results/design
 ```
 
-For de novo inference, supply the expected number of slots or their core-relative split coordinates. In the absence of user-supplied flanks the evaluator clusters reads from both strands. For reads with known adapters, pass their forward-orientation DNA using `--flank5` and/or `--flank3` to trim before inference.
+For de novo inference, supply the expected number of slots or their core-relative split coordinates. In the absence of user-supplied flanks the evaluator clusters reads from both strands. For reads with known adapters, pass their forward-orientation DNA using `--flank5` and/or `--flank3` to trim before inference. Consensus calls weight aligned A/C/G/T substitutions by per-base FASTQ Phred scores capped at Q40 and use read counts to determine insertion or deletion presence.
 
 ```console
 recomb-eval --mode denovo --fastq core_reads.fastq --num-fragments 6 --min-len 450 --max-len 750 --max-reads 2000 --workers 2 --bootstrap 100 --out-dir results/denovo
 ```
 
 A FASTQ directory can contain multiple plain or gzipped files. The full input contributes to structural QC. `--max-reads` caps the full-length sample used for inference (zero uses all eligible reads). With no control, `--nominal-error-rate` supplies the expected total per-base sequencing error. The fitted mixture and bootstrap intervals are conditional on that calibration. Each evaluation writes a JSON summary, Markdown report, per-read calls, and construct, junction, breakpoint, identifiability and calibration tables.
+
+### Independent topology audit
+
+Add `--audit-topology` to either evaluation command to write `topology_audit.tsv.gz`. Its rows match `per_read_calls.tsv.gz` in order, including repeated read IDs. Report totals count the analyzed full-length reads after `--max-reads` sampling. The audit adds runtime because it scores every distinct catalog fragment against each entire oriented core using local Smith–Waterman alignment. Biopython is sufficient. An installed parasail package can accelerate ACGTN comparisons.
+
+Each slot retains all best-scoring fragments and their parents. `compatible_parent_count` counts parents present among the winners in every slot. A read is `uninformative` if any slot's best score is zero or every slot permits every parent in a multi-parent catalog. Otherwise a surviving parent gives a `compatible` call and an empty intersection gives `mosaic`. The two tied-slot counts distinguish multiple winning parents (which may share a fragment) from multiple winning fragment sequences.
+
+For review, compare `slot_call` with `main_model_class`, the HMM class with the highest posterior probability among correct, chimera and defect. For example, a correct/mosaic row flags a disagreement. Local matches can occur anywhere in the core, so the audit alone cannot establish fragment order.
+
+### Standalone exact fragment order
+
+From the unpacked source distribution or a checkout, build the optional utility with a C++17 compiler and zlib development headers and library. For example, using GCC with a synthetic 15-slot catalog and gzipped reads:
+
+```console
+g++ -std=c++17 -O2 analysis/exact_order.cpp -lz -o exact_order
+./exact_order synthetic_15_slots.tsv synthetic_reads.fastq.gz
+```
+
+The input catalog is a TSV with exactly three columns in this order, `construct_id`, `fragment_index` and `fragment_seq`. Give each construct a nonempty ID and exactly one row per slot from 1 through 15. Use forward-orientation, non-overlapping core fragments of A/C/G/T. Across the entire catalog, each sequence must be unique and no sequence may be a prefix of another, ignoring case. Pass one or more gzip-compressed four-line FASTQ files.
+
+The utility scans each read and its reverse complement for contiguous runs of 15 exact catalog fragments. A single span provides one of four calls:
+
+| Call | Meaning |
+|---|---|
+| `canonical` | Slots 1 through 15 in order from one parent |
+| `ordered_mixed` | Slots 1 through 15 in order from multiple parents |
+| `reordered` | All 15 slots present once in a different order |
+| `repeated_missing` | A 15-fragment span with a repeated slot and a missing slot |
+
+`multiple_spans` marks ambiguous reads with more than one candidate span across the two orientations. `no_exact_span` is unassessable for order and can include incomplete or error-containing reads. The output is a TSV header and one count row pooled over all files. Divide each count by `total` (all input FASTQ records) to report its observed fraction. The four single-span calls describe exact sequence support. Fractions conditional on a single span use the sum of those four counts as their denominator and should be reported with the single-span fraction of `total`.
 
 ## Dashboard inputs and outputs
 

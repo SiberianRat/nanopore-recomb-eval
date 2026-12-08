@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "nanopore-recomb-eval"
-version = "0.1.0"
+version = "0.2.0"
 description = "Read-level evaluation of DNA assembly topology and sequence fidelity"
 readme = "README.md"
 requires-python = ">=3.10"
-license = {file = "LICENSE"}
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = ["numpy>=1.24", "biopython>=1.80"]
 
 [project.optional-dependencies]
@@ -18,5 +19,9 @@ plot = ["matplotlib>=3.7"]
 recomb-eval = "recomb_eval.cli:main"
 recomb-plot = "recomb_eval.plotting:main"
 
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["recomb_eval"]

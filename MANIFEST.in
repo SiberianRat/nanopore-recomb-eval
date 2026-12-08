@@ -1,0 +1,16 @@
+# Rebuild the file list from the release allowlist.
+global-exclude *
+
+include LICENSE MANIFEST.in README.md pyproject.toml
+include src/recomb_eval/*.py
+include scripts/run_recomb_eval.py scripts/plot_assembly_dashboard.py
+include examples/generate_synthetic_demo.py
+include docs/design_manifest_schema.md docs/metrics_reference.md
+include analysis/exact_order.cpp
+include tests/test_recomb_eval.py tests/test_quality_consensus.py tests/test_topology_audit.py
+include src/nanopore_recomb_eval.egg-info/PKG-INFO
+include src/nanopore_recomb_eval.egg-info/SOURCES.txt
+include src/nanopore_recomb_eval.egg-info/dependency_links.txt
+include src/nanopore_recomb_eval.egg-info/entry_points.txt
+include src/nanopore_recomb_eval.egg-info/requires.txt
+include src/nanopore_recomb_eval.egg-info/top_level.txt

@@ -6,6 +6,7 @@ import gzip
 import json
 import os
 from os.path import join
+from tempfile import mkstemp
 
 import numpy as np
 
@@ -162,6 +163,31 @@ def write_outputs(out_dir, reads, refs, stats, model, ident, em, base, ci, sensi
         edit_histogram=np.bincount(base["counts"]).tolist() if len(base["counts"]) else [],
         pi_null=em["pi_null"],
     )
+    audit_path = join(out, "topology_audit.tsv.gz")
+    if parameters.get("audit_topology"):
+        from .topology_audit import FIELDS, audit_rows
+
+        counts = dict(compatible=0, mosaic=0, uninformative=0)
+
+        def counted_rows():
+            for row in audit_rows(reads, refs, em["posteriors"]):
+                counts[row["slot_call"]] += 1
+                yield row
+
+        fd, temp_path = mkstemp(dir=out, prefix=".topology_audit-", suffix=".tsv.gz")
+        try:
+            os.close(fd)
+            tsv(temp_path, FIELDS, counted_rows())
+            os.replace(temp_path, audit_path)
+        except BaseException:
+            os.unlink(temp_path)
+            raise
+        summary["topology_audit"] = counts
+    else:
+        try:
+            os.remove(audit_path)
+        except FileNotFoundError:
+            pass
     with open(join(out, "recomb_eval_summary.json"), "w", encoding="utf-8") as stream:
         json.dump(summary, stream, indent=2, allow_nan=False)
         stream.write("\n")
@@ -225,6 +251,15 @@ def write_outputs(out_dir, reads, refs, stats, model, ident, em, base, ci, sensi
             "The frame metric assumes a coding sequence starting at core offset zero.",
         ]
     )
+    if "topology_audit" in summary:
+        lines.extend([
+            "",
+            "## Independent slot audit",
+            "",
+            f"Among {len(reads):,} analyzed full-length reads, the slot audit called "
+            f"{counts['compatible']:,} compatible, {counts['mosaic']:,} mosaic and "
+            f"{counts['uninformative']:,} uninformative.",
+        ])
     with open(join(out, "recomb_eval_report.md"), "w", encoding="utf-8") as stream:
         stream.write("\n".join(lines) + "\n")
     return summary

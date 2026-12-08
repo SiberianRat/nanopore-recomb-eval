@@ -14,3 +14,16 @@ results/
 *.fq.gz
 *.png
 *.pdf
+
+.codex-tasks/
+.env
+.env.*
+.envrc
+.netrc
+_netrc
+.pypirc
+*.pem
+*.key
+
+/exact_order
+/exact_order.exe

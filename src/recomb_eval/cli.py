@@ -116,6 +116,10 @@ def main(argv=None):
     p.add_argument("--max-reads", type=int, default=20000)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--bootstrap", type=int, default=400)
+    p.add_argument(
+        "--audit-topology", action="store_true", default=argparse.SUPPRESS,
+        help="write an independent per-slot Smith-Waterman audit of the analyzed reads",
+    )
     args = p.parse_args(argv)
     if args.mode == "design" and not args.design:
         p.error("--design is required for design mode")

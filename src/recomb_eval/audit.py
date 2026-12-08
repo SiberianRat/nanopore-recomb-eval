@@ -27,6 +27,18 @@ KMER_CODE = BASE_CODE.tobytes()
 QS_FIELD = re.compile(rb"(?:^|\s)qs:f:([^\s]+)")
 
 
+def _phred_vote_weights():
+    # Index by the FASTQ byte (Phred+33). Cap at Q40 so extreme qualities
+    # carry at most the weight of a 1-in-10,000 error probability.
+    q = np.clip(np.arange(256) - 33, 0, 40)
+    odds = 3 * np.expm1(q * (math.log(10) / 10))  # 3 * (1-e) / e
+    # Clip uninformative calls to zero. Fixed-point log odds make chunk sums exact.
+    return np.rint(1_000_000 * np.log(np.maximum(1, odds))).astype(np.int64)
+
+
+_PHRED_VOTE_WEIGHTS = _phred_vote_weights()
+
+
 @dataclass(frozen=True)
 class Motif:
     """Use disjoint exact seeds to find all bounded-substitution hits."""
@@ -176,16 +188,29 @@ def count_alignment(aligned, counts, insertions):
         insertions[boundary, 1] += 1
 
 
-def vote_chunk(task):
+def _vote_chunk(task, with_quality=True):
     seed, reads = task
     counts, insertion_counts = empty_counts(len(seed))
+    # The fifth column absorbs ambiguous observations and is excluded from calling.
+    scores = np.zeros((len(seed), 5), dtype=np.int64) if with_quality else None
+    positions = np.arange(len(seed))
     insertion_votes = defaultdict(Counter)
     for read in reads:
         aligned = align_read(seed, read)
         count_alignment(aligned, counts, insertion_counts)
+        if scores is not None:
+            codes = base_codes(read.sequence)
+            weights = _PHRED_VOTE_WEIGHTS[np.frombuffer(read.quality, dtype=np.uint8)]
+            for a, b, c, d in aligned.blocks:
+                scores[positions[a:b], codes[c:d]] += weights[c:d]
         for boundary, c, d in aligned.insertions:
             insertion_votes[boundary][read.sequence[c:d]] += 1
-    return counts, dict(insertion_votes)
+    return counts, scores, dict(insertion_votes)
+
+
+def vote_chunk(task):
+    counts, _, inserts = _vote_chunk(task, with_quality=False)
+    return counts, inserts
 
 
 def insertion_consensus(votes):
@@ -209,18 +234,23 @@ def consensus(pool, reads):
     seed = next(read.sequence for read in ranked if len(read.sequence) == mode)
     candidates = ranked
     counts, _ = empty_counts(len(seed))
+    scores = np.zeros((len(seed), 4), dtype=np.int64)
     votes = defaultdict(Counter)
-    for bases, inserts in pool.imap(vote_chunk, ((seed, batch) for batch in chunks(candidates))):
+    for bases, weights, inserts in pool.imap(_vote_chunk, ((seed, batch) for batch in chunks(candidates))):
         counts += bases
+        scores += weights[:, :4]
         for boundary, choices in inserts.items():
             votes[boundary].update(choices)
+    # With no positive canonical evidence, use the original majority and tie rules.
+    unweighted = ~scores.any(axis=1)
+    scores[unweighted] = counts[unweighted, :4]
     reference = bytearray()
     for position in range(len(seed) + 1):
         if sum(votes[position].values()) * 2 > len(candidates):
             reference.extend(insertion_consensus(votes[position]))
         if position == len(seed) or counts[position, 5] * 2 > len(candidates):
             continue
-        canonical = counts[position, :4]
+        canonical = scores[position]
         best = max(canonical)
         if not best:
             reference.append(seed[position])

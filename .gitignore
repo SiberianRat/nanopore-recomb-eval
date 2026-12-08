@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+*.whl
+.venv/
+.pytest_cache/
+.coverage
+demo_data/
+results/
+*.fastq*
+*.fq
+*.fq.gz
+*.png
+*.pdf

@@ -68,11 +68,23 @@ For de novo inference, supply the expected number of slots or their core-relativ
 recomb-eval --mode denovo --fastq core_reads.fastq --num-fragments 6 --min-len 450 --max-len 750 --max-reads 2000 --workers 2 --bootstrap 100 --out-dir results/denovo
 ```
 
-A FASTQ directory can contain multiple plain or gzipped files. The full input contributes to structural QC. `--max-reads` caps the full-length sample used for inference (zero uses all eligible reads). With no control, `--nominal-error-rate` supplies the expected total per-base sequencing error. The fitted mixture and bootstrap intervals are conditional on that calibration. Each evaluation writes a JSON summary, Markdown report, per-read calls, and construct, junction, breakpoint, identifiability and calibration tables.
+### Read selection for posterior inference
+
+Both design and de novo modes use `--analysis-mode posterior` by default. The evaluator fits the model to at most 20,000 eligible full-length reads, sampled proportionally by FASTQ file when the eligible count exceeds the cap. Set a positive `--max-reads` to choose a different cap, as in the de novo command above. A FASTQ directory can contain multiple plain or gzipped files. Structural QC uses the full input in both modes.
+
+Use `--analysis-mode full` to fit the same model and infer posterior probabilities for every eligible full-length read. Including more reads can increase runtime and memory use. In full mode, omit `--max-reads` or set it to `0`. Using `--max-reads 0` on its own also selects full mode.
+
+```console
+recomb-eval --mode design --analysis-mode full --fastq reads.fastq.gz --design targets.fasta --split-points 100,200,300,400,500 --out-dir results/design-full
+```
+
+The JSON summary records the effective `analysis_mode` and `max_reads` in `parameters`. The Markdown report gives the read selection method and the eligible and analyzed full-length read counts.
+
+With no control, `--nominal-error-rate` supplies the expected total per-base sequencing error. The fitted mixture and bootstrap intervals are conditional on that calibration. Each evaluation also writes per-read calls and construct, junction, breakpoint, identifiability and calibration tables.
 
 ### Independent topology audit
 
-Add `--audit-topology` to either evaluation command to write `topology_audit.tsv.gz`. Its rows match `per_read_calls.tsv.gz` in order, including repeated read IDs. Report totals count the analyzed full-length reads after `--max-reads` sampling. The audit adds runtime because it scores every distinct catalog fragment against each entire oriented core using local Smith–Waterman alignment. Biopython is sufficient. An installed parasail package can accelerate ACGTN comparisons.
+Add `--audit-topology` to either evaluation command to write `topology_audit.tsv.gz`. Its rows match `per_read_calls.tsv.gz` in order, including repeated read IDs. Report totals count the analyzed full-length reads. The audit adds runtime because it scores every distinct catalog fragment against each entire oriented core using local Smith–Waterman alignment. Biopython is sufficient. An installed parasail package can accelerate ACGTN comparisons.
 
 Each slot retains all best-scoring fragments and their parents. `compatible_parent_count` counts parents present among the winners in every slot. A read is `uninformative` if any slot's best score is zero or every slot permits every parent in a multi-parent catalog. Otherwise a surviving parent gives a `compatible` call and an empty intersection gives `mosaic`. The two tied-slot counts distinguish multiple winning parents (which may share a fragment) from multiple winning fragment sequences.
 
@@ -111,10 +123,14 @@ The dashboard maps every read, then uses a reproducible mapped/unmapped sample f
 | `per_target_counts_all_samples.tsv` | All-read counts and percentages per target, plus the unmapped bin |
 | `edit_distance_distribution.tsv` | Inclusive edit thresholds and denominators per sample and reference basis |
 | `assembly_summary.tsv`, `assembly_summary.md` | Target representation, calibration-adjusted assembly estimates, intervals and junction summaries |
+| `all_pass_topology.tsv` | Expected read counts and fractions of all pass reads per sample, manifest group and across all samples |
 | `fig1_<sample_id>_dashboard` | Abundance, depth, target representation and cumulative edit distances |
 | `fig2_all_samples_overview` | Depth heatmap, edit curves and assembly estimates with 95% intervals |
 | `fig3_recombination_junctions` | Junction switch rates and crossover offsets in 50-base bins |
+| `fig4_all_pass_topology` | Design-consistent, recombinant and other reads as a 100% stack, with the combined design-plus-recombination percentage and pass count |
 
 Each figure is exported as a 300-dpi PNG and a PDF. In the heatmap, a blank cell indicates a target absent from that sample's catalog.
+
+The topology composition includes every pass read, including unclassified reads. The topology success rate in the assembly summary is conditional on nondefective full-length reads. Pooled composition divides summed expected counts by summed pass counts. When an evaluator summary lacks a usable composition estimate, the sample and its pools are marked unavailable. The table is also written with `--summary-only`.
 
 The [design manifest schema](docs/design_manifest_schema.md) covers accepted layouts and coordinates. The [metrics reference](docs/metrics_reference.md) defines denominators, confidence tiers and inference limits.

@@ -195,10 +195,17 @@ def write_outputs(out_dir, reads, refs, stats, model, ident, em, base, ci, sensi
     def pct(value):
         return f"{value:.2%}" if value is not None else "unavailable"
 
+    if parameters.get("analysis_mode") == "full":
+        method = "Full mode infers posterior probabilities for every eligible full-length read."
+    else:
+        method = "In posterior mode, the fit uses a sample stratified by FASTQ file."
+
     lines = [
         "# DNA assembly evaluation",
         "",
-        f"{stats['sampled_reads']:,} full-length reads entered the {refs.mode} analysis. "
+        method,
+        f"The {refs.mode} analysis used {stats['sampled_reads']:,} of "
+        f"{stats['full_length_oriented_reads']:,} eligible full-length reads. "
         f"Across all {stats['total_pass_reads']:,} input reads, {stats['full_length_rate']:.2%} passed structural QC.",
         "",
         f"Error calibration used {model.source} (total edit rate {model.total_error_rate:.2%}).",

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import redirect_stderr
 import csv
 from dataclasses import replace
 import gzip
 import importlib.util
+from io import StringIO
 import itertools
 import json
 import math
@@ -24,7 +26,7 @@ import numpy as np
 
 sys.path.insert(0, join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 from recomb_eval import plotting
-from recomb_eval.cli import main
+from recomb_eval.cli import main, run
 from recomb_eval.deconvolution import (
     EditMixture,
     _visits,
@@ -63,6 +65,12 @@ def write_text(path, value):
 def read_text(path):
     with open(path, encoding="utf-8") as stream:
         return stream.read()
+
+
+def run_dashboard(*args):
+    script = join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                  "scripts", "plot_assembly_dashboard.py")
+    subprocess.run([sys.executable, "-B", script, *args], check=True)
 
 
 def sequence(rng, n):
@@ -109,6 +117,95 @@ def stratified_draw(pmf, n, rng):
 
 
 class RecombEvalTests(unittest.TestCase):
+    def test_cli_posterior_read_scope(self):
+        rng = random.Random(12)
+        a, b = (sequence(rng, 80) for _ in range(2))
+        records = [a, b, a, b, a[:40] + b[40:], a[:20]]
+        cases = (
+            ("default", [], "posterior", 20_000, 5),
+            ("full", ["--analysis-mode", "full"], "full", 0, 5),
+            ("legacy_full", ["--max-reads", "0"], "full", 0, 5),
+            ("legacy_sample", ["--max-reads", "2"], "posterior", 2, 2),
+            ("sample", ["--analysis-mode", "posterior", "--max-reads", "2"], "posterior", 2, 2),
+            ("full_zero", ["--analysis-mode", "full", "--max-reads", "0"], "full", 0, 5),
+        )
+        with tempfile.TemporaryDirectory() as root:
+            targets = join(root, "targets.fasta")
+            reads = join(root, "reads.fastq")
+            write_text(targets, f">a\n{a.decode()}\n>b\n{b.decode()}\n")
+            fastq(reads, [read(i, seq) for i, seq in enumerate(records)])
+            script = join(os.path.dirname(__file__), "..", "scripts", "run_recomb_eval.py")
+            command = [
+                sys.executable, "-B", script,
+                "--mode", "design", "--design", targets, "--fastq", reads,
+                "--split-points", "40", "--min-len", "60", "--max-len", "100",
+                "--workers", "1", "--bootstrap", "3",
+            ]
+            summaries = {}
+            calls = {}
+            for label, options, mode, cap, analyzed in cases:
+                with self.subTest(label=label):
+                    out = join(root, label)
+                    proc = subprocess.run(
+                        [*command, "--out-dir", out, *options], capture_output=True, text=True
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    summary = json.loads(read_text(join(out, "recomb_eval_summary.json")))
+                    summaries[label] = summary
+                    self.assertEqual(summary["parameters"]["analysis_mode"], mode)
+                    self.assertEqual(summary["parameters"]["max_reads"], cap)
+                    self.assertEqual(summary["preprocessing"]["total_pass_reads"], 6)
+                    self.assertEqual(summary["preprocessing"]["full_length_oriented_reads"], 5)
+                    self.assertEqual(summary["preprocessing"]["sampled_reads"], analyzed)
+                    report = read_text(join(out, "recomb_eval_report.md"))
+                    self.assertIn(f"used {analyzed} of 5 eligible full-length reads", report)
+                    if mode == "full":
+                        method = "Full mode infers posterior probabilities"
+                    else:
+                        method = "sample stratified by FASTQ file"
+                    self.assertIn(method, report)
+                    with gzip.open(join(out, "per_read_calls.tsv.gz"), "rt") as stream:
+                        calls[label] = stream.readlines()
+                    self.assertEqual(len(calls[label]), analyzed + 1)
+
+            self.assertEqual(summaries["full"]["metrics"], summaries["legacy_full"]["metrics"])
+            self.assertEqual(calls["full"], calls["legacy_full"])
+
+            # Old programmatic callers supply a cap without an analysis mode.
+            legacy_args = SimpleNamespace(**summaries["legacy_full"]["parameters"])
+            del legacy_args.analysis_mode
+            legacy_args.out_dir = join(root, "programmatic")
+            result = run(legacy_args)
+            self.assertEqual(result["parameters"]["analysis_mode"], "full")
+            self.assertEqual(result["parameters"]["max_reads"], 0)
+            self.assertEqual(result["metrics"], summaries["full"]["metrics"])
+            self.assertFalse(hasattr(legacy_args, "analysis_mode"))
+
+    def test_cli_rejects_invalid_read_scope_before_io(self):
+        cases = (
+            (["--analysis-mode", "full", "--max-reads", "1"], "full requires --max-reads 0"),
+            (
+                ["--analysis-mode", "posterior", "--max-reads", "0"],
+                "posterior requires a positive --max-reads",
+            ),
+            (["--max-reads", "-1"], "--max-reads must be zero or a positive integer"),
+            (["--max-reads", "two"], "argument --max-reads: invalid int value"),
+            (["--analysis-mode", "invalid"], "argument --analysis-mode: invalid choice"),
+        )
+        with tempfile.TemporaryDirectory() as root:
+            out = join(root, "out")
+            args = [
+                "--mode", "design", "--design", join(root, "absent.fasta"),
+                "--fastq", join(root, "absent.fastq"), "--out-dir", out,
+            ]
+            for options, message in cases:
+                with self.subTest(options=options), redirect_stderr(StringIO()) as stderr:
+                    with self.assertRaises(SystemExit) as raised:
+                        main([*args, *options])
+                    self.assertEqual(raised.exception.code, 2)
+                    self.assertIn(message, stderr.getvalue())
+                    self.assertFalse(os.path.exists(out))
+
     def test_short_15_fragment_design_mode(self):
         rng = random.Random(1052)
         lengths = [48, 49, 50, 51] * 3 + [49, 50, 51]
@@ -365,6 +462,8 @@ class RecombEvalTests(unittest.TestCase):
                 [
                     "--mode",
                     "denovo",
+                    "--analysis-mode",
+                    "full",
                     "--fastq",
                     str(sample),
                     "--control-fastq",
@@ -387,6 +486,9 @@ class RecombEvalTests(unittest.TestCase):
                 {c["sequence"] for c in summary["constructs"]}, {s.decode() for s in parents}
             )
             self.assertEqual(summary["preprocessing"]["full_length_rate"], 1)
+            self.assertEqual(summary["preprocessing"]["sampled_reads"], 80)
+            self.assertEqual(summary["parameters"]["analysis_mode"], "full")
+            self.assertEqual(summary["parameters"]["max_reads"], 0)
             self.assertEqual(summary["error_model"]["source"], "control")
             self.assertEqual(summary["error_model"]["control_reads_used"], 80)
             self.assertGreater(summary["metrics"]["topology_success_rate_fl"], 0.95)
@@ -604,6 +706,84 @@ class RecombEvalTests(unittest.TestCase):
             self.assertAlmostEqual(pmf.sum(), 1.0)
             self.assertAlmostEqual(np.dot(np.arange(len(pmf)), pmf), 1.4 * factor * 360 / 270)
 
+    def test_all_pass_topology_cli_pooling_and_missing_estimates(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = sequence(random.Random(15), 50)
+            write_text(join(root, "ref.fa"), ">target\n" + target.decode() + "\n")
+            manifest = ["sample_id\tgroup\tfastq_path\treference_fasta\teval_dir"]
+            for name, group, total, full, design_yield in [
+                ("all", "all", 10, 8, .25), ("second", "all", 30, 18, .4),
+                ("third", "solo", 5, 4, math.nextafter(.6, 1)),
+            ]:
+                folder = join(root, name)
+                os.mkdir(folder)
+                manifest.append(f"{name}\t{group}\t{name}.fastq\tref.fa\t{name}")
+                records = [read(i, target if i < full else b"N" * 50) for i in range(total)]
+                fastq(join(root, name + ".fastq"), records)
+                summary = dict(preprocessing=dict(total_pass_reads=total, sampled_reads=2,
+                                                  full_length_oriented_reads=full),
+                               constructs=[dict(fragments=["target"])], confidence_intervals={},
+                               metrics=dict(topology_success_rate_total_yield=design_yield,
+                                            defect_fraction_fl=.25, topology_success_rate_fl=None,
+                                            overall_perfect_yield_total=None,
+                                            molecule_error_free_given_topology=None))
+                write_text(join(folder, "recomb_eval_summary.json"), json.dumps(summary))
+                write_text(join(folder, "per_junction_metrics.tsv"), "junction\tem_recombination_rate\n")
+                write_text(join(folder, "breakpoints.tsv"), "query_offset\n")
+            write_text(join(root, "samples.tsv"), "\n".join(manifest) + "\n")
+            out = join(root, "tables")
+            command = ["--samples-tsv", join(root, "samples.tsv"),
+                       "--out-dir", out, "--ed-sample-reads", "3", "--summary-only"]
+            run_dashboard(*command)
+            path = join(out, "all_pass_topology.tsv")
+            rows = plotting.read_table(path)
+            self.assertEqual([(r["scope"], r["sample_id"], r["group"]) for r in rows], [
+                ("sample", "all", "all"), ("sample", "second", "all"), ("sample", "third", "solo"),
+                ("group", "", "all"), ("group", "", "solo"), ("all", "", ""),
+            ])
+            categories = ("design", "recombination", "other", "design_plus_recombination")
+            for row, total, counts in zip(rows, [10, 30, 5, 40, 5, 45], [
+                (2.5, 3.5, 4, 6), (12, 1.5, 16.5, 13.5), (3, 0, 2, 3),
+                (14.5, 5, 20.5, 19.5), (3, 0, 2, 3), (17.5, 5, 22.5, 22.5),
+            ]):
+                self.assertEqual(row["status"], "available")
+                self.assertEqual(int(row["total_pass_reads"]), total)
+                for category, count in zip(categories, counts):
+                    self.assertAlmostEqual(float(row[category + "_expected_reads"]), count)
+                    self.assertAlmostEqual(float(row[category + "_fraction"]), count / total)
+
+            self.assertFalse(any(f.endswith((".png", ".pdf")) for f in os.listdir(out)))
+
+            summary_path = join(root, "second", "recomb_eval_summary.json")
+            original = read_text(summary_path)
+            for section, field, value in [
+                ("metrics", "defect_fraction_fl", None),
+                ("preprocessing", "full_length_oriented_reads", 31),
+                ("metrics", "defect_fraction_fl", float("nan")),
+                ("metrics", "defect_fraction_fl", -0.1),
+                ("metrics", "defect_fraction_fl", True),
+                ("metrics", "topology_success_rate_total_yield", .5),  # More than V/T.
+            ]:
+                with self.subTest(field=field, value=value):
+                    summary = json.loads(original)
+                    if value is None:
+                        del summary[section][field]
+                    else:
+                        summary[section][field] = value
+                    write_text(summary_path, json.dumps(summary))
+                    run_dashboard(*command)
+                    updated = plotting.read_table(path)
+                    self.assertEqual(len(updated), len(rows))
+                    for i, (before, after) in enumerate(zip(rows, updated)):
+                        if i in (1, 3, 5):  # Second sample, its group, and the all-samples pool.
+                            self.assertEqual(after["total_pass_reads"], before["total_pass_reads"])
+                            self.assertEqual(after["status"], "unavailable")
+                            for category in categories:
+                                self.assertEqual(after[category + "_fraction"], "")
+                                self.assertEqual(after[category + "_expected_reads"], "")
+                        else:
+                            self.assertEqual(after, before)
+
     def test_synthetic_demo_and_summary_pipeline(self):
         script = join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples", "generate_synthetic_demo.py")
         with tempfile.TemporaryDirectory() as root:
@@ -634,13 +814,18 @@ class RecombEvalTests(unittest.TestCase):
                 self.assertEqual(len(calls), 48)
                 self.assertTrue(all(r["has_flank5"] == r["has_flank3"] == "True" for r in calls))
             out = join(root, "dashboard")
+            figures = join(root, "figures")
             render = importlib.util.find_spec("matplotlib") is not None
-            plotting.main(["--samples-tsv", join(root, "samples.tsv"), "--core-fasta",
-                           join(root, "targets_core.fasta"), "--out-dir", str(out),
-                           "--ed-sample-reads", "100", *([] if render else ["--summary-only"])])
+            run_dashboard("--samples-tsv", join(root, "samples.tsv"), "--core-fasta",
+                          join(root, "targets_core.fasta"), "--out-dir", str(out),
+                          "--fig-dir", figures, "--ed-sample-reads", "100",
+                          *([] if render else ["--summary-only"]))
             counts = plotting.read_table(join(out, "per_target_counts_all_samples.tsv"))
             ed = plotting.read_table(join(out, "edit_distance_distribution.tsv"))
             rows = plotting.read_table(join(out, "assembly_summary.tsv"))
+            topology = plotting.read_table(join(out, "all_pass_topology.tsv"))
+            self.assertTrue(all(r["status"] == "available" for r in topology))
+            self.assertEqual(int(topology[-1]["total_pass_reads"]), 400 * len(samples))
             self.assertEqual([r["sample_id"] for r in rows], [s.name for s in samples])
             md = read_text(join(out, "assembly_summary.md"))
             for s, row in zip(samples, rows):
@@ -674,7 +859,9 @@ class RecombEvalTests(unittest.TestCase):
                 self.assertEqual(mapper.views(target, oriented), (catalog[name], core_refs[name]))
             if render:
                 stems = [f"fig1_{s.name}_dashboard" for s in samples]
-                for stem in stems + ["fig2_all_samples_overview", "fig3_recombination_junctions"]:
+                for stem in stems + ["fig2_all_samples_overview", "fig3_recombination_junctions",
+                                     "fig4_all_pass_topology"]:
                     for ext, magic in [(".png", b"\x89PNG"), (".pdf", b"%PDF")]:
-                        with open(join(out, stem + ext), "rb") as stream:
+                        self.assertFalse(os.path.exists(join(out, stem + ext)))
+                        with open(join(figures, stem + ext), "rb") as stream:
                             self.assertEqual(stream.read(len(magic)), magic)

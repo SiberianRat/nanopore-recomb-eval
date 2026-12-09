@@ -111,10 +111,14 @@ The dashboard maps every read, then uses a reproducible mapped/unmapped sample f
 | `per_target_counts_all_samples.tsv` | All-read counts and percentages per target, plus the unmapped bin |
 | `edit_distance_distribution.tsv` | Inclusive edit thresholds and denominators per sample and reference basis |
 | `assembly_summary.tsv`, `assembly_summary.md` | Target representation, calibration-adjusted assembly estimates, intervals and junction summaries |
+| `all_pass_topology.tsv` | Expected read counts and fractions of all pass reads per sample, manifest group and across all samples |
 | `fig1_<sample_id>_dashboard` | Abundance, depth, target representation and cumulative edit distances |
 | `fig2_all_samples_overview` | Depth heatmap, edit curves and assembly estimates with 95% intervals |
 | `fig3_recombination_junctions` | Junction switch rates and crossover offsets in 50-base bins |
+| `fig4_all_pass_topology` | Design-consistent, recombinant and other reads as a 100% stack, with the combined design-plus-recombination percentage and pass count |
 
 Each figure is exported as a 300-dpi PNG and a PDF. In the heatmap, a blank cell indicates a target absent from that sample's catalog.
+
+The topology composition includes every pass read, including unclassified reads. The topology success rate in the assembly summary is conditional on nondefective full-length reads. Pooled composition divides summed expected counts by summed pass counts. When an evaluator summary lacks a usable composition estimate, the sample and its pools are marked unavailable. The table is also written with `--summary-only`.
 
 The [design manifest schema](docs/design_manifest_schema.md) covers accepted layouts and coordinates. The [metrics reference](docs/metrics_reference.md) defines denominators, confidence tiers and inference limits.

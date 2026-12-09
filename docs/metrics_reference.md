@@ -51,6 +51,21 @@ Let C, X and D be the sums of these three posterior columns, R the sampled read 
 | `topology_fidelity` | Consistent divided by consistent plus involved for a parent with positive denominator. |
 | `support`, `consensus_matches_design` | Discovery-cluster read support in de novo mode, and equality of the polished assigned-read consensus to the design in design mode, when available. |
 
+### All-pass topology composition
+
+Figure 4 and `all_pass_topology.tsv` use the same expected read counts. Let **T** be `preprocessing.total_pass_reads`, **L** be `preprocessing.full_length_oriented_reads`, **d** be `metrics.defect_fraction_fl`, and **y** be `metrics.topology_success_rate_total_yield`. The fitted full-length mixture gives an estimated **V = L × (1 − d)** nondefective full-length reads.
+
+| TSV category | Expected reads | Interpretation |
+|---|---:|---|
+| `design` | T × y | Full-length reads consistent with a catalog topology (an inferred parent in de novo mode) |
+| `recombination` | V − T × y | Nondefective full-length reads with a topology outside the catalog |
+| `other` | T − V | All reads outside the full-length oriented set, including unclassified reads, plus expected full-length defects |
+| `design_plus_recombination` | V | Combined total of the first two categories |
+
+Each `*_expected_reads` value can be fractional. Each `*_fraction` divides that count by **T**, including reads that the dashboard mapper could not assign. Figure 4 displays those fractions as percentages. The conditional `topology_success_rate_fl` instead divides the expected design-consistent count by **V** when **V** is positive. Breakpoint tables count switch events and can contain multiple events from one read.
+
+The `scope` column identifies sample rows in manifest order, group rows in order of first appearance, and one `all` row. Pools sum expected counts and pass counts over member samples before calculating fractions. Missing, nonnumeric, nonfinite or infeasible composition inputs give `status=unavailable` and blank estimate fields for the sample and every pool containing it. The full pass denominator remains visible. Rounding at probability boundaries is tolerated.
+
 ### Junctions and crossover offsets
 
 Junction Jj lies between slots j and j+1. `expected_jump_reads` sums posterior switch probabilities at that junction with nondefect weighting. `em_recombination_rate` is the fitted switch probability, with update (expected jumps + 0.5) / (expected nondefective reads + 10), clipped to [0.0001, 0.8] for multiple parents. A single parent gives zero. `parent_pair_matrix` contains expected directed off-diagonal transitions. Shared fragments can permit a hidden switch inside a catalog-compatible tuple.

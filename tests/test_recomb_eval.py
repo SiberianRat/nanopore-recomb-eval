@@ -65,6 +65,12 @@ def read_text(path):
         return stream.read()
 
 
+def run_dashboard(*args):
+    script = join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                  "scripts", "plot_assembly_dashboard.py")
+    subprocess.run([sys.executable, "-B", script, *args], check=True)
+
+
 def sequence(rng, n):
     return bytes(rng.choices(b"ACGT", k=n))
 
@@ -604,6 +610,84 @@ class RecombEvalTests(unittest.TestCase):
             self.assertAlmostEqual(pmf.sum(), 1.0)
             self.assertAlmostEqual(np.dot(np.arange(len(pmf)), pmf), 1.4 * factor * 360 / 270)
 
+    def test_all_pass_topology_cli_pooling_and_missing_estimates(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = sequence(random.Random(15), 50)
+            write_text(join(root, "ref.fa"), ">target\n" + target.decode() + "\n")
+            manifest = ["sample_id\tgroup\tfastq_path\treference_fasta\teval_dir"]
+            for name, group, total, full, design_yield in [
+                ("all", "all", 10, 8, .25), ("second", "all", 30, 18, .4),
+                ("third", "solo", 5, 4, math.nextafter(.6, 1)),
+            ]:
+                folder = join(root, name)
+                os.mkdir(folder)
+                manifest.append(f"{name}\t{group}\t{name}.fastq\tref.fa\t{name}")
+                records = [read(i, target if i < full else b"N" * 50) for i in range(total)]
+                fastq(join(root, name + ".fastq"), records)
+                summary = dict(preprocessing=dict(total_pass_reads=total, sampled_reads=2,
+                                                  full_length_oriented_reads=full),
+                               constructs=[dict(fragments=["target"])], confidence_intervals={},
+                               metrics=dict(topology_success_rate_total_yield=design_yield,
+                                            defect_fraction_fl=.25, topology_success_rate_fl=None,
+                                            overall_perfect_yield_total=None,
+                                            molecule_error_free_given_topology=None))
+                write_text(join(folder, "recomb_eval_summary.json"), json.dumps(summary))
+                write_text(join(folder, "per_junction_metrics.tsv"), "junction\tem_recombination_rate\n")
+                write_text(join(folder, "breakpoints.tsv"), "query_offset\n")
+            write_text(join(root, "samples.tsv"), "\n".join(manifest) + "\n")
+            out = join(root, "tables")
+            command = ["--samples-tsv", join(root, "samples.tsv"),
+                       "--out-dir", out, "--ed-sample-reads", "3", "--summary-only"]
+            run_dashboard(*command)
+            path = join(out, "all_pass_topology.tsv")
+            rows = plotting.read_table(path)
+            self.assertEqual([(r["scope"], r["sample_id"], r["group"]) for r in rows], [
+                ("sample", "all", "all"), ("sample", "second", "all"), ("sample", "third", "solo"),
+                ("group", "", "all"), ("group", "", "solo"), ("all", "", ""),
+            ])
+            categories = ("design", "recombination", "other", "design_plus_recombination")
+            for row, total, counts in zip(rows, [10, 30, 5, 40, 5, 45], [
+                (2.5, 3.5, 4, 6), (12, 1.5, 16.5, 13.5), (3, 0, 2, 3),
+                (14.5, 5, 20.5, 19.5), (3, 0, 2, 3), (17.5, 5, 22.5, 22.5),
+            ]):
+                self.assertEqual(row["status"], "available")
+                self.assertEqual(int(row["total_pass_reads"]), total)
+                for category, count in zip(categories, counts):
+                    self.assertAlmostEqual(float(row[category + "_expected_reads"]), count)
+                    self.assertAlmostEqual(float(row[category + "_fraction"]), count / total)
+
+            self.assertFalse(any(f.endswith((".png", ".pdf")) for f in os.listdir(out)))
+
+            summary_path = join(root, "second", "recomb_eval_summary.json")
+            original = read_text(summary_path)
+            for section, field, value in [
+                ("metrics", "defect_fraction_fl", None),
+                ("preprocessing", "full_length_oriented_reads", 31),
+                ("metrics", "defect_fraction_fl", float("nan")),
+                ("metrics", "defect_fraction_fl", -0.1),
+                ("metrics", "defect_fraction_fl", True),
+                ("metrics", "topology_success_rate_total_yield", .5),  # More than V/T.
+            ]:
+                with self.subTest(field=field, value=value):
+                    summary = json.loads(original)
+                    if value is None:
+                        del summary[section][field]
+                    else:
+                        summary[section][field] = value
+                    write_text(summary_path, json.dumps(summary))
+                    run_dashboard(*command)
+                    updated = plotting.read_table(path)
+                    self.assertEqual(len(updated), len(rows))
+                    for i, (before, after) in enumerate(zip(rows, updated)):
+                        if i in (1, 3, 5):  # Second sample, its group, and the all-samples pool.
+                            self.assertEqual(after["total_pass_reads"], before["total_pass_reads"])
+                            self.assertEqual(after["status"], "unavailable")
+                            for category in categories:
+                                self.assertEqual(after[category + "_fraction"], "")
+                                self.assertEqual(after[category + "_expected_reads"], "")
+                        else:
+                            self.assertEqual(after, before)
+
     def test_synthetic_demo_and_summary_pipeline(self):
         script = join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples", "generate_synthetic_demo.py")
         with tempfile.TemporaryDirectory() as root:
@@ -634,13 +718,18 @@ class RecombEvalTests(unittest.TestCase):
                 self.assertEqual(len(calls), 48)
                 self.assertTrue(all(r["has_flank5"] == r["has_flank3"] == "True" for r in calls))
             out = join(root, "dashboard")
+            figures = join(root, "figures")
             render = importlib.util.find_spec("matplotlib") is not None
-            plotting.main(["--samples-tsv", join(root, "samples.tsv"), "--core-fasta",
-                           join(root, "targets_core.fasta"), "--out-dir", str(out),
-                           "--ed-sample-reads", "100", *([] if render else ["--summary-only"])])
+            run_dashboard("--samples-tsv", join(root, "samples.tsv"), "--core-fasta",
+                          join(root, "targets_core.fasta"), "--out-dir", str(out),
+                          "--fig-dir", figures, "--ed-sample-reads", "100",
+                          *([] if render else ["--summary-only"]))
             counts = plotting.read_table(join(out, "per_target_counts_all_samples.tsv"))
             ed = plotting.read_table(join(out, "edit_distance_distribution.tsv"))
             rows = plotting.read_table(join(out, "assembly_summary.tsv"))
+            topology = plotting.read_table(join(out, "all_pass_topology.tsv"))
+            self.assertTrue(all(r["status"] == "available" for r in topology))
+            self.assertEqual(int(topology[-1]["total_pass_reads"]), 400 * len(samples))
             self.assertEqual([r["sample_id"] for r in rows], [s.name for s in samples])
             md = read_text(join(out, "assembly_summary.md"))
             for s, row in zip(samples, rows):
@@ -674,7 +763,9 @@ class RecombEvalTests(unittest.TestCase):
                 self.assertEqual(mapper.views(target, oriented), (catalog[name], core_refs[name]))
             if render:
                 stems = [f"fig1_{s.name}_dashboard" for s in samples]
-                for stem in stems + ["fig2_all_samples_overview", "fig3_recombination_junctions"]:
+                for stem in stems + ["fig2_all_samples_overview", "fig3_recombination_junctions",
+                                     "fig4_all_pass_topology"]:
                     for ext, magic in [(".png", b"\x89PNG"), (".pdf", b"%PDF")]:
-                        with open(join(out, stem + ext), "rb") as stream:
+                        self.assertFalse(os.path.exists(join(out, stem + ext)))
+                        with open(join(figures, stem + ext), "rb") as stream:
                             self.assertEqual(stream.read(len(magic)), magic)

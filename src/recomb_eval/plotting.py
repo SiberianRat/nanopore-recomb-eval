@@ -8,9 +8,11 @@ from concurrent.futures import ProcessPoolExecutor
 import csv
 from dataclasses import dataclass
 import json
+import math
 from os.path import dirname, join
 import os
 import random
+import textwrap
 
 import numpy as np
 from Bio import SeqIO
@@ -133,6 +135,29 @@ class Profile:
     distribution: list
     rates: list
     offsets: Counter
+    topology_counts: tuple[float, float, float] | None
+
+
+def all_pass_counts(summary, total):
+    """Estimate design, recombinant and other reads on the full pass denominator."""
+    full = summary["preprocessing"].get("full_length_oriented_reads")
+    if type(full) is not int or not 0 <= full <= total:
+        return None
+
+    rates = []
+    for field in ("topology_success_rate_total_yield", "defect_fraction_fl"):
+        rate = summary["metrics"].get(field)
+        # JSON numeric scalars only. Allow small excursions from posterior arithmetic.
+        if type(rate) not in (int, float) or not -1e-12 <= rate <= 1 + 1e-12:
+            return None
+        rates.append(min(1.0, max(0.0, rate)))
+    design_yield, defect = rates
+    design = total * design_yield
+    nondefective = full * (1 - defect)
+    if design > nondefective + 1e-12 * full:
+        return None
+    design = min(design, nondefective)
+    return design, nondefective - design, total - nondefective
 
 
 def profile(task):
@@ -174,7 +199,8 @@ def profile(task):
     folder = sample.evaluation
     with open(join(folder, "recomb_eval_summary.json"), encoding="utf-8") as stream:
         summary = json.load(stream)
-    if summary["preprocessing"]["total_pass_reads"] != total:
+    reported_total = summary["preprocessing"].get("total_pass_reads")
+    if isinstance(reported_total, bool) or reported_total != total:
         raise ValueError(f"{sample.name}: evaluation and FASTQ read totals differ")
     junctions = sorted(read_table(join(folder, "per_junction_metrics.tsv")), key=lambda r: int(r["junction"]))
     m = len(summary["constructs"][0]["fragments"])
@@ -217,18 +243,45 @@ def profile(task):
             distribution.append(dict(**meta, basis=basis, threshold=threshold, sample_reads=n,
                                      mapped_sample_reads=nm, unmapped_sample_reads=n - nm,
                                      cumulative_reads=int(value), cumulative_fraction=fraction))
-    return Profile(row, abundance, distribution, rates, offsets)
+    return Profile(row, abundance, distribution, rates, offsets, all_pass_counts(summary, total))
 
 
 def percentage(value):
     return "NA" if value is None else f"{value:.1%}"
 
 
-def write_tables(profiles, out):
+def topology_rows(profiles):
+    def compose(scope, members, sample_id="", group=""):
+        total = sum(p.row["total_pass_reads"] for p in members)
+        available = all(p.topology_counts is not None for p in members)
+        row = dict(scope=scope, sample_id=sample_id, group=group, total_pass_reads=total,
+                   status="available" if available else "unavailable")
+        counts = (None,) * 4
+        if available:
+            design, recombination, other = map(math.fsum, zip(*(p.topology_counts for p in members)))
+            counts = (design, recombination, other, design + recombination)
+        for key, count in zip(("design", "recombination", "other", "design_plus_recombination"), counts):
+            row[f"{key}_expected_reads"] = count
+            row[f"{key}_fraction"] = count / total if available else None
+        return row
+
+    rows = []
+    groups = defaultdict(list)
+    for p in profiles:
+        group = p.row["group"]
+        groups[group].append(p)
+        rows.append(compose("sample", [p], p.row["sample_id"], group))
+    rows.extend(compose("group", members, group=group) for group, members in groups.items())
+    rows.append(compose("all", profiles))
+    return rows
+
+
+def write_tables(profiles, out, topology):
     for name, rows in [
         ("per_target_counts_all_samples", [r for p in profiles for r in p.abundance]),
         ("edit_distance_distribution", [r for p in profiles for r in p.distribution]),
         ("assembly_summary", [p.row for p in profiles]),
+        ("all_pass_topology", topology),
     ]:
         fields = list(dict.fromkeys(k for row in rows for k in row))
         tsv(join(out, name + ".tsv"), fields, rows)
@@ -270,7 +323,57 @@ def save(plt, fig, out, name):
         plt.close(fig)
 
 
-def draw(profiles, out):
+def draw_all_pass(plt, rows, out):
+    labels, positions = [], []
+    height = 0
+    for row in rows:
+        if row["scope"] == "sample":
+            name = "Sample  " + row["sample_id"]
+        elif row["scope"] == "group":
+            name = "Group  " + row["group"]
+        else:
+            name = "All samples"
+        lines = textwrap.wrap(name, width=34)
+        labels.append("\n".join(lines))
+        span = max(1, .55 * len(lines))
+        positions.append(height + span / 2)
+        height += span
+
+    fig, ax = plt.subplots(figsize=(10, 1.9 + .44 * height), constrained_layout=True)
+    left = np.zeros(len(rows))
+    for key, label, color, ink in [
+        ("design", "Design-consistent", "#246078", "white"),
+        ("recombination", "Recombination", "#E5A85D", "#192929"),
+        ("other", "Other", "#CED5D7", "#192929"),
+    ]:
+        widths = np.array([100 * r[f"{key}_fraction"] if r["status"] == "available" else np.nan
+                           for r in rows])
+        ax.barh(positions, widths, left=left, height=.64, color=color, label=label)
+        for y, start, width in zip(positions, left, widths):
+            if width >= 12:
+                ax.text(start + width / 2, y, f"{width:.1f}%", ha="center", va="center",
+                        color=ink, fontsize=8)
+        left += widths
+    ax.set_yticks(positions, labels, fontsize=9, parse_math=False)
+    for tick, row in zip(ax.get_yticklabels(), rows):
+        if row["scope"] != "sample":
+            tick.set_fontweight("bold")
+    ax.set(xlim=(0, 100), ylim=(height, 0), xlabel="Percent of all pass reads",
+           title="All-pass topology composition")
+    details = ax.secondary_yaxis("right")
+    ax.text(1.01, 1.01, "Design + recombination", transform=ax.transAxes,
+            fontsize=9, ha="left", va="bottom")
+    details.set_yticks(positions, [
+        (percentage(r["design_plus_recombination_fraction"]) if r["status"] == "available"
+         else "Unavailable") + f"    (n={r['total_pass_reads']:,})"
+        for r in rows
+    ], fontsize=9)
+    details.tick_params(length=0)
+    fig.legend(*ax.get_legend_handles_labels(), loc="outside lower center", ncols=3)
+    save(plt, fig, out, "fig4_all_pass_topology")
+
+
+def draw(profiles, out, topology):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -361,6 +464,7 @@ def draw(profiles, out):
                ylabel="Inferred events")
     breaks.legend(fontsize=8)
     save(plt, fig, out, "fig3_recombination_junctions")
+    draw_all_pass(plt, topology, out)
 
 
 def main(argv=None):
@@ -386,10 +490,11 @@ def main(argv=None):
         else:
             profiles = list(map(profile, tasks))
         os.makedirs(args.out_dir, exist_ok=True)
-        write_tables(profiles, args.out_dir)
+        topology = topology_rows(profiles)
+        write_tables(profiles, args.out_dir, topology)
         if not args.summary_only:
             try:
-                draw(profiles, args.fig_dir or args.out_dir)
+                draw(profiles, args.fig_dir or args.out_dir, topology)
             except ModuleNotFoundError as error:
                 if error.name != "matplotlib":
                     raise

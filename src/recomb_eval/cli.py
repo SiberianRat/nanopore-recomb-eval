@@ -23,8 +23,35 @@ from .reference import discover_denovo_references, dna, load_design_manifest
 from .report import write_outputs
 
 
+DEFAULT_MAX_READS = 20_000
+
+
+class _ReadScopeError(ValueError):
+    pass
+
+
+def _resolve_read_scope(analysis_mode, max_reads):
+    if max_reads is not None and max_reads < 0:
+        raise _ReadScopeError("--max-reads must be zero or a positive integer")
+    if analysis_mode is None:
+        analysis_mode = "full" if max_reads == 0 else "posterior"
+    if analysis_mode == "full":
+        if max_reads not in (None, 0):
+            raise _ReadScopeError("--analysis-mode full requires --max-reads 0 or an omitted cap")
+        return analysis_mode, 0
+    if analysis_mode == "posterior":
+        if max_reads == 0:
+            raise _ReadScopeError("--analysis-mode posterior requires a positive --max-reads cap")
+        return analysis_mode, DEFAULT_MAX_READS if max_reads is None else max_reads
+    raise _ReadScopeError("--analysis-mode must be posterior or full")
+
+
 def run(args):
+    analysis_mode, max_reads = _resolve_read_scope(
+        getattr(args, "analysis_mode", None), getattr(args, "max_reads", None)
+    )
     params = vars(args).copy()
+    params.update(analysis_mode=analysis_mode, max_reads=max_reads)
     refs = (
         load_design_manifest(args.design, args.split_points, args.num_fragments)
         if args.mode == "design"
@@ -40,7 +67,7 @@ def run(args):
     reads, stats = preprocess(
         args.fastq,
         **options,
-        max_reads=args.max_reads,
+        max_reads=max_reads,
         ref_sequences=[c.full_seq for c in refs.constructs] if refs else (),
     )
     if not reads:
@@ -113,7 +140,16 @@ def main(argv=None):
     p.add_argument("--flank3")
     p.add_argument("--min-len", type=int)
     p.add_argument("--max-len", type=int)
-    p.add_argument("--max-reads", type=int, default=20000)
+    p.add_argument(
+        "--analysis-mode", choices=("posterior", "full"),
+        help="Read selection for the posterior fit. posterior (default) samples by FASTQ file. "
+        "full uses every eligible full-length read and can increase runtime and memory use.",
+    )
+    p.add_argument(
+        "--max-reads", type=int, metavar="N",
+        help=f"Positive cap on eligible full-length reads in posterior mode (default {DEFAULT_MAX_READS:,}). "
+        "Use 0 for full mode, either alone or with --analysis-mode full.",
+    )
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--bootstrap", type=int, default=400)
     p.add_argument(
@@ -127,12 +163,14 @@ def main(argv=None):
         p.error("--load-error-model cannot be combined with --control-fastq or --control-ref")
     if args.control_ref and not args.control_fastq:
         p.error("--control-ref requires --control-fastq")
-    if min(args.num_fragments, args.workers) < 1 or min(args.max_reads, args.bootstrap) < 0:
-        p.error("Invalid fragment, worker, sample or bootstrap count")
+    if min(args.num_fragments, args.workers) < 1 or args.bootstrap < 0:
+        p.error("Invalid fragment, worker or bootstrap count")
     if any(x is not None and x < 1 for x in (args.min_len, args.max_len)):
         p.error("Length bounds must be positive")
     try:
         summary = run(args)
+    except _ReadScopeError as e:
+        p.error(str(e))
     except (ValueError, OSError) as e:
         p.exit(1, f"recomb_eval: {e}\n")
 

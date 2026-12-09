@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import redirect_stderr
 import csv
 from dataclasses import replace
 import gzip
 import importlib.util
+from io import StringIO
 import itertools
 import json
 import math
@@ -24,7 +26,7 @@ import numpy as np
 
 sys.path.insert(0, join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 from recomb_eval import plotting
-from recomb_eval.cli import main
+from recomb_eval.cli import main, run
 from recomb_eval.deconvolution import (
     EditMixture,
     _visits,
@@ -115,6 +117,95 @@ def stratified_draw(pmf, n, rng):
 
 
 class RecombEvalTests(unittest.TestCase):
+    def test_cli_posterior_read_scope(self):
+        rng = random.Random(12)
+        a, b = (sequence(rng, 80) for _ in range(2))
+        records = [a, b, a, b, a[:40] + b[40:], a[:20]]
+        cases = (
+            ("default", [], "posterior", 20_000, 5),
+            ("full", ["--analysis-mode", "full"], "full", 0, 5),
+            ("legacy_full", ["--max-reads", "0"], "full", 0, 5),
+            ("legacy_sample", ["--max-reads", "2"], "posterior", 2, 2),
+            ("sample", ["--analysis-mode", "posterior", "--max-reads", "2"], "posterior", 2, 2),
+            ("full_zero", ["--analysis-mode", "full", "--max-reads", "0"], "full", 0, 5),
+        )
+        with tempfile.TemporaryDirectory() as root:
+            targets = join(root, "targets.fasta")
+            reads = join(root, "reads.fastq")
+            write_text(targets, f">a\n{a.decode()}\n>b\n{b.decode()}\n")
+            fastq(reads, [read(i, seq) for i, seq in enumerate(records)])
+            script = join(os.path.dirname(__file__), "..", "scripts", "run_recomb_eval.py")
+            command = [
+                sys.executable, "-B", script,
+                "--mode", "design", "--design", targets, "--fastq", reads,
+                "--split-points", "40", "--min-len", "60", "--max-len", "100",
+                "--workers", "1", "--bootstrap", "3",
+            ]
+            summaries = {}
+            calls = {}
+            for label, options, mode, cap, analyzed in cases:
+                with self.subTest(label=label):
+                    out = join(root, label)
+                    proc = subprocess.run(
+                        [*command, "--out-dir", out, *options], capture_output=True, text=True
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    summary = json.loads(read_text(join(out, "recomb_eval_summary.json")))
+                    summaries[label] = summary
+                    self.assertEqual(summary["parameters"]["analysis_mode"], mode)
+                    self.assertEqual(summary["parameters"]["max_reads"], cap)
+                    self.assertEqual(summary["preprocessing"]["total_pass_reads"], 6)
+                    self.assertEqual(summary["preprocessing"]["full_length_oriented_reads"], 5)
+                    self.assertEqual(summary["preprocessing"]["sampled_reads"], analyzed)
+                    report = read_text(join(out, "recomb_eval_report.md"))
+                    self.assertIn(f"used {analyzed} of 5 eligible full-length reads", report)
+                    if mode == "full":
+                        method = "Full mode infers posterior probabilities"
+                    else:
+                        method = "sample stratified by FASTQ file"
+                    self.assertIn(method, report)
+                    with gzip.open(join(out, "per_read_calls.tsv.gz"), "rt") as stream:
+                        calls[label] = stream.readlines()
+                    self.assertEqual(len(calls[label]), analyzed + 1)
+
+            self.assertEqual(summaries["full"]["metrics"], summaries["legacy_full"]["metrics"])
+            self.assertEqual(calls["full"], calls["legacy_full"])
+
+            # Old programmatic callers supply a cap without an analysis mode.
+            legacy_args = SimpleNamespace(**summaries["legacy_full"]["parameters"])
+            del legacy_args.analysis_mode
+            legacy_args.out_dir = join(root, "programmatic")
+            result = run(legacy_args)
+            self.assertEqual(result["parameters"]["analysis_mode"], "full")
+            self.assertEqual(result["parameters"]["max_reads"], 0)
+            self.assertEqual(result["metrics"], summaries["full"]["metrics"])
+            self.assertFalse(hasattr(legacy_args, "analysis_mode"))
+
+    def test_cli_rejects_invalid_read_scope_before_io(self):
+        cases = (
+            (["--analysis-mode", "full", "--max-reads", "1"], "full requires --max-reads 0"),
+            (
+                ["--analysis-mode", "posterior", "--max-reads", "0"],
+                "posterior requires a positive --max-reads",
+            ),
+            (["--max-reads", "-1"], "--max-reads must be zero or a positive integer"),
+            (["--max-reads", "two"], "argument --max-reads: invalid int value"),
+            (["--analysis-mode", "invalid"], "argument --analysis-mode: invalid choice"),
+        )
+        with tempfile.TemporaryDirectory() as root:
+            out = join(root, "out")
+            args = [
+                "--mode", "design", "--design", join(root, "absent.fasta"),
+                "--fastq", join(root, "absent.fastq"), "--out-dir", out,
+            ]
+            for options, message in cases:
+                with self.subTest(options=options), redirect_stderr(StringIO()) as stderr:
+                    with self.assertRaises(SystemExit) as raised:
+                        main([*args, *options])
+                    self.assertEqual(raised.exception.code, 2)
+                    self.assertIn(message, stderr.getvalue())
+                    self.assertFalse(os.path.exists(out))
+
     def test_short_15_fragment_design_mode(self):
         rng = random.Random(1052)
         lengths = [48, 49, 50, 51] * 3 + [49, 50, 51]
@@ -371,6 +462,8 @@ class RecombEvalTests(unittest.TestCase):
                 [
                     "--mode",
                     "denovo",
+                    "--analysis-mode",
+                    "full",
                     "--fastq",
                     str(sample),
                     "--control-fastq",
@@ -393,6 +486,9 @@ class RecombEvalTests(unittest.TestCase):
                 {c["sequence"] for c in summary["constructs"]}, {s.decode() for s in parents}
             )
             self.assertEqual(summary["preprocessing"]["full_length_rate"], 1)
+            self.assertEqual(summary["preprocessing"]["sampled_reads"], 80)
+            self.assertEqual(summary["parameters"]["analysis_mode"], "full")
+            self.assertEqual(summary["parameters"]["max_reads"], 0)
             self.assertEqual(summary["error_model"]["source"], "control")
             self.assertEqual(summary["error_model"]["control_reads_used"], 80)
             self.assertGreater(summary["metrics"]["topology_success_rate_fl"], 0.95)

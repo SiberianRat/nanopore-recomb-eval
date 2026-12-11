@@ -14,6 +14,18 @@ recomb-plot --help
 
 Use `python -m pip install .` for evaluation and summary tables alone. The two scripts in `scripts/` also run from a checkout with the dependencies installed.
 
+## Read-level breakpoint map
+
+For a 15-slot design, install the supplied scfvrecomb package in the same environment and point both callers at the matching parent panel.
+
+```console
+python -m pip install /path/to/scfvrecomb
+python -m pip install ".[structure,plot]"
+recomb-breakmap --fastq reads/ --design panel.tsv --teacher-ref cores.fa --teacher-fragments tiles.tsv --out ../private-qc/run-01 --plot
+```
+
+Open `fragments.svg` to inspect individual reads. Join `events.tsv` to `reads.tsv` by `id` for the source calls, donor evidence and coordinate system of each interval. The [breakpoint guide](docs/breakmap.md) gives input formats, reverse-strand coordinate conversion and examples for plotting selected reads.
+
 ## Synthetic demo
 
 From the repository root, generate an experiment in a sibling directory. The default seed is 42. The generator creates eight six-fragment targets, one single-parent control, and two experimental samples with elevated switch probabilities at junctions 2 and 4. Each file contains 400 reads. The experimental samples also contain short and unoriented reads.

@@ -33,7 +33,9 @@ For the edit mixture, shorter reference lengths thin the control distribution an
 
 ## HMM and EM estimates
 
-The hidden state is a candidate parent at each fragment slot. Emissions score matches, substitutions, and context-dependent indels against slot references. The model uses 9-mers and padded semi-global alignments for short slots (median unique-fragment length below 80 bp) and 11-mers otherwise. A transition can stay or switch to another parent, weighted by parent abundance. EM estimates parent proportions, junction-specific switch rates and the defect prior.
+Every catalog parent is a hidden state at every fragment slot. For each analyzed read, the evaluator aligns every distinct fragment sequence in a slot to the same read window. Parents sharing that sequence use the same emission, scored from quality-binned matches and substitutions, gap opens by homopolymer context, and gap extensions. When the median length of the slot-specific unique fragments is below 80 bp, each window extends up to 15 bases on either side and semi-global alignment permits free read overhangs. Otherwise the model uses global alignment to the unpadded window.
+
+The number of fragment evaluations per read is the sum of the distinct fragment counts across slots. Large panels with many distinct sequences therefore require more alignment time and more memory for cached counts. Each parent retains its own HMM column. A transition can stay or switch to another parent, weighted by parent abundance. EM estimates parent proportions, junction-specific switch rates and the defect prior.
 
 The per-read probabilities `p_correct`, `p_chimera` and `p_defect` sum to one. Correct means the fragment sequence tuple is present in the catalog, including cases where several hidden paths give the same tuple. Chimera is non-null posterior mass outside the catalog. A null emission captures poor fits. If the best slot-wise improvement over a single parent is below one log unit, the model assigns all non-null mass to correct topology. `assigned` identifies the most likely catalog parent conditional on a valid tuple.
 

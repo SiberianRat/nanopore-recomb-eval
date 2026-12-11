@@ -21,6 +21,7 @@ import tempfile
 from time import perf_counter
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -43,11 +44,13 @@ from recomb_eval.error_model import (
 )
 from recomb_eval.io_preprocess import FastqRead, iter_fastq, preprocess, revcomp
 from recomb_eval.likelihood_hmm import (
+    CandidateIndex,
     alignment_features,
     cache_evidence,
     forward_backward,
     transitions,
     valid_log_priors,
+    weights,
 )
 from recomb_eval.reference import (
     build_reference_set,
@@ -117,6 +120,70 @@ def stratified_draw(pmf, n, rng):
 
 
 class RecombEvalTests(unittest.TestCase):
+    def test_all_candidate_emissions_match_direct_alignments(self):
+        rng = random.Random(231)
+        model = default_error_model()
+        for length in (45, 300):
+            with self.subTest(length=length):
+                fragments = [sequence(rng, length) for _ in range(17)]
+                pairs = list(itertools.product(fragments, fragments[:4]))
+                pairs.append(pairs[0])  # Separate design ID, identical construct.
+                refs = build_reference_set("design", [
+                    construct(str(i), pair) for i, pair in enumerate(pairs)
+                ])
+                left, right = pairs[0]
+                mid = length // 2
+                seq = left[:mid] + b"GG" + left[mid:] + right[:mid] + right[mid + 2:]
+                # Exercise Q-bin boundaries and, in long mode, a match count above 255.
+                pattern = (42, 43, 48, 53, 58, 63)
+                quality = bytes(pattern[i % 6] if i % length < 30 else 63 for i in range(len(seq)))
+                record = replace(read("indels", seq), quality=quality)
+                index = CandidateIndex(refs)
+                with patch("recomb_eval.likelihood_hmm.alignment_features",
+                           wraps=alignment_features) as align:
+                    evidence = index.evaluate(record)
+                self.assertEqual(align.call_count, 17 + 4)
+                self.assertEqual(evidence.active, tuple(range(len(pairs))))
+                actual, null = evidence.emissions(model)
+
+                # Use the original manifest sequences in column order, independent
+                # of the index's unique-fragment table and feature-row offsets.
+                short = length < 80
+                bins = np.array([sum(q >= edge for edge in (43, 48, 53, 58, 63))
+                                 for q in quality])
+                expected = np.empty((2, len(pairs)))
+                for slot in range(2):
+                    pad = 15 if short else 0
+                    a = max(0, slot * length - pad)
+                    b = min(len(seq), (slot + 1) * length + pad)
+                    for i, pair in enumerate(pairs):
+                        features = alignment_features(pair[slot], seq[a:b], bins[a:b], short)
+                        expected[slot, i] = features @ weights(model)
+                        if i == 0:
+                            self.assertGreater(features[12:14].sum(), 0)
+                np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-10)
+                p = model.total_error_rate
+                expected_null = len(seq) * (.85 * math.log1p(-p) + .15 * math.log(p / 3))
+                self.assertAlmostEqual(null, expected_null)
+
+    def test_process_evidence_shares_parent_layout_and_preserves_read_order(self):
+        rng = random.Random(232)
+        parts = [sequence(rng, 40) for _ in range(3)]
+        refs = build_reference_set("design", [construct(str(i), (part, parts[0]))
+                                               for i, part in enumerate(parts)])
+        records = [read(i, parts[i % 3] + parts[0][:40 - i]) for i in range(33)]
+        serial = cache_evidence(records, refs)
+        parallel = cache_evidence(records, refs, workers=2)
+        for results in (serial, parallel):
+            self.assertTrue(all(e.active is results[0].active for e in results))
+            self.assertTrue(all(e.lookup is results[0].lookup for e in results))
+            self.assertFalse(results[0].lookup.flags.writeable)
+        for a, b in zip(serial, parallel, strict=True):
+            self.assertEqual(a.length, b.length)
+            self.assertEqual(a.active, b.active)
+            np.testing.assert_array_equal(a.lookup, b.lookup)
+            np.testing.assert_array_equal(a.features, b.features)
+
     def test_cli_posterior_read_scope(self):
         rng = random.Random(12)
         a, b = (sequence(rng, 80) for _ in range(2))

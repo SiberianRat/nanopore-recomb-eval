@@ -19,7 +19,7 @@ target_b	2	GGATAC	2
 | `fragment_seq` | Required contiguous DNA in the forward orientation. Lowercase is normalized. Each slot must retain at least one base. |
 | `overlap_bp` | Optional integer, default 0. Number of leading bases also present as the suffix of the preceding raw fragment. The first fragment requires zero. The overlap must match exactly and be shorter than the current raw fragment. |
 
-The evaluator keeps the first copy of each overlap. In the example, the first assembled sequence is `AACCGGTTAC`, partitioned into `AACCGG` and `TTAC`. Every parent must have the same number of slots. Slot lengths can vary. Identical fragments in the same slot share a likelihood state. Distinct IDs may specify identical complete constructs, which limits parent attribution.
+The evaluator keeps the first copy of each overlap. In the example, the first assembled sequence is `AACCGGTTAC`, partitioned into `AACCGG` and `TTAC`. Every parent must have the same number of slots. Slot lengths can vary. Parents with identical fragments in the same slot share that slot's emission score and retain separate HMM states. Distinct IDs may specify identical complete constructs, which limits parent attribution.
 
 ## Full-sequence table and FASTA
 

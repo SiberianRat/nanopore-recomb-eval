@@ -121,106 +121,32 @@ class CandidateIndex:
         self.refs = refs
         slots = refs.slot_unique_fragments
         self.short_mode = np.median([len(f.seq) for slot in slots for f in slot]) < 80
-        self.k = 9 if self.short_mode else 11
-        self.full = WordIndex((c.full_seq for c in refs.constructs), self.k)
-        self.slot = [WordIndex((f.seq for f in fs), self.k) for fs in slots]
+        self.active = tuple(range(len(refs.constructs)))
+        self.n_features = sum(map(len, slots))
+        offsets = np.cumsum([0, *(len(slot) for slot in slots[:-1])])
+        self.lookup = refs.construct_slot_frag_idx.T + offsets[:, None]
+        self.lookup.setflags(write=False)
 
-    @staticmethod
-    def _short_candidates(ids, active, leaders, winners, full_score):
-        # A valid design could be assembled from the chosen states without
-        # visiting its own state. Include all such catalogued tuples when
-        # deciding whether another candidate will fit.
-        def reachable(states):
-            fragments = ids[list(states)]
-            return np.flatnonzero((ids[:, None, :] == fragments).any(axis=1).all(axis=1))
-
-        by_score = lambda i: (-full_score[i], i)
-        priority = sorted(active - winners, key=by_score)
-        mandatory = list(leaders) + sorted(winners - set(leaders), key=by_score)
-        baseline = reachable(mandatory)
-        if len(baseline) > 32:
-            # E.g. 33 identical designs cannot all fit in a 32-state HMM.
-            return (mandatory + sorted(set(baseline) - winners, key=by_score))[:32]
-        low, high = 0, min(len(priority), 32 - len(mandatory))
-        best = baseline
-        while low < high:
-            mid = (low + high + 1) // 2
-            possible = reachable(mandatory + priority[:mid])
-            if len(possible) <= 32:
-                best, low = possible, mid
-            else:
-                high = mid - 1
-        return best
-
-    def evaluate(self, read):
-        refs = self.refs
+    def _features(self, read):
         seq = read.sequence
-        ids = refs.construct_slot_frag_idx
-        full_score = self.full.score(kmers(seq, self.k))
-        leaders = top(full_score, 3)
-        active = set(leaders)
-        windows = []
         qbins = np.searchsorted(
             [43, 48, 53, 58, 63], np.frombuffer(read.quality, np.uint8), side="right"
         )
-        for m, (a, b) in enumerate(refs.split_coords_norm):
+        features = np.empty((self.n_features, 17), dtype=np.int32)
+        row = 0
+        for (a, b), fragments in zip(self.refs.split_coords_norm, self.refs.slot_unique_fragments):
             start, end = round(a * len(seq)), round(b * len(seq))
             if self.short_mode:
                 start, end = max(0, start - 15), min(len(seq), end + 15)
-            part = seq[start:end]
-            words = kmers(part, self.k)
-            scores = self.slot[m].score(words)
-            selected = set(top(scores, 4 if self.short_mode else 6)) | set(ids[leaders, m])
-            if len(ids) > 64:
-                active.update(np.flatnonzero(np.isin(ids[:, m], list(selected))))
-            windows.append((part, qbins[start:end], scores, len(words), selected))
-        if len(ids) <= 64:
-            active = range(len(ids))
-        elif len(active) > 32 or (self.short_mode and len(active) < len(ids)):
-            winners = set(leaders)
-            for m, (_, _, scores, _, _) in enumerate(windows):
-                # One best full-length representative of each slot-winning fragment.
-                u = int(top(scores, 1)[0])
-                group = np.flatnonzero(ids[:, m] == u)
-                winners.add(group[full_score[group].argmax()])
-            if self.short_mode:
-                active = self._short_candidates(ids, active, leaders, winners, full_score)
-            else:
-                active = winners | set(sorted(active, key=lambda i: (-full_score[i], i))[:32])
-                # Retain other targets whose tuple can be emitted by these states.
-                possible = np.ones(len(ids), dtype=bool)
-                for m in range(ids.shape[1]):
-                    possible &= np.isin(ids[:, m], ids[list(active), m])
-                active.update(np.flatnonzero(possible))
-        active = tuple(sorted(active))
-        lookup = np.empty((len(windows), len(active)), dtype=int)
-        features = []
-        for m, (part, qs, scores, nwords, selected) in enumerate(windows):
-            needed = ids[list(active), m]
-            ranked = sorted(set(needed), key=lambda u: (-scores[u], u))
-            exact = selected | set(ranked[:8 if self.short_mode else 12])
-            row = {}
-            for u in ranked:
-                ref = refs.slot_unique_fragments[m][u].seq
-                if u in exact:
-                    feat = alignment_features(ref, part, qs, semi_global=self.short_mode)
-                elif self.short_mode:
-                    # Free query ends may introduce extra words; only missing
-                    # reference words bound edits in a semi-global alignment.
-                    lost = self.slot[m].sizes[u] - scores[u]
-                    bound = max(len(ref) - len(part), (lost + self.k - 1) // self.k)
-                    feat = np.zeros(17, dtype=int)
-                    feat[-2:] = len(ref) - bound, bound
-                else:
-                    bound = audit.kmer_edit_bound(
-                        ref, part, self.slot[m].sizes[u], nwords, scores[u]
-                    )
-                    feat = np.zeros(17, dtype=int)
-                    feat[-2:] = len(part) - bound, bound
-                row[u] = len(features)
-                features.append(feat)
-            lookup[m] = [row[u] for u in needed]
-        return Evidence(active, np.asarray(features, dtype=np.int32), lookup, len(seq))
+            part, qs = seq[start:end], qbins[start:end]
+            for fragment in fragments:
+                features[row] = alignment_features(fragment.seq, part, qs, semi_global=self.short_mode)
+                row += 1
+        # Count ranges vary with slot length. Cache the smallest lossless integer type.
+        return features.astype(np.min_scalar_type(int(features.max())), copy=False)
+
+    def evaluate(self, read):
+        return Evidence(self.active, self._features(read), self.lookup, len(read.sequence))
 
 
 def _init_worker(refs):
@@ -229,14 +155,17 @@ def _init_worker(refs):
 
 
 def _evaluate(read):
-    return _index.evaluate(read)
+    return _index._features(read), len(read.sequence)
 
 
 def cache_evidence(reads, refs, workers=1):
+    index = CandidateIndex(refs)
     if workers > 1 and len(reads) >= 32:
         with Pool(workers, initializer=_init_worker, initargs=(refs,)) as pool:
-            return list(pool.imap(_evaluate, reads, chunksize=16))
-    index = CandidateIndex(refs)
+            return [
+                Evidence(index.active, features, index.lookup, length)
+                for features, length in pool.imap(_evaluate, reads, chunksize=16)
+            ]
     return [index.evaluate(r) for r in reads]
 
 

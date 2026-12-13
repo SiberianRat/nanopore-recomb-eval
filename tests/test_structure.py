@@ -230,13 +230,20 @@ class StructureTests(unittest.TestCase):
             self.assertEqual([r["id"] for r in rows], [f"r{i}" for i in range(151)])
             for i, row in enumerate(rows):
                 if i == 150:
-                    self.assertEqual(row["class"], "deletion_recombination")
+                    self.assertEqual(row["class"], "unknown")
+                    self.assertEqual(row["raw_class"], "deletion_recombination")
                     self.assertEqual(json.loads(row["parents"]), ["p0", "p1", "p0"])
                     self.assertEqual(json.loads(row["switch_slots"]), [None, 6])
                     self.assertEqual(row["switch_slot"], "")
                     self.assertEqual(row["distinct_parent_count"], "2")
                     continue
                 self.assertEqual(row["class"], "intact" if i % 2 else "recombination_only")
+                if not i % 2:
+                    proof, = json.loads(row["junction_evidence"])
+                    self.assertEqual((proof["index"], proof["junction_before_slot"],
+                                      proof["certified_read_cut"], proof["reason"]),
+                                     (1, 3, 108, "unique_exact_split"))
+                self.assertEqual(row["raw_class"], "intact" if i % 2 else "recombination_only")
                 self.assertEqual(json.loads(row["parents"]), ["p0"] if i % 2 else ["p0", "p1"])
             serial = root / "serial.tsv"
             main(["--design", str(design), "--fastq", str(fastq), "--out", str(serial), "--workers", "1"])

@@ -6,7 +6,7 @@ import argparse
 from bisect import bisect_right
 from collections import Counter
 import csv
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import cached_property, lru_cache
 from itertools import accumulate, product
 import json
@@ -19,7 +19,9 @@ from Bio.Align import PairwiseAligner
 
 from .io_preprocess import iter_fastq, revcomp
 from .reference import load_design_manifest
-from .structure import CIGAR, MIN_LOSS, SWITCH_GAIN, StructureCall, StructureCaller, WORD
+from .structure import CIGAR, MIN_LOSS, SWITCH_GAIN, StructureCall, StructureCaller, WORD, _closed_ranges
+from .switch_reporting import (detection, equivalent_offsets, fixed_nominal_seam, native_location,
+                               split_candidate_types, summary_rows, typed_ranges)
 
 
 SLOTS = 15
@@ -28,7 +30,9 @@ TEACHER_ELIGIBLE = {"full_length", "gapped_chimera", "internal_deletion"}
 TEACHER_FIELDS = ("status", "strand", "insert_len", "best_gene", "E_single", "E_split",
                   "improvement", "chimeric", "geneA", "geneB", "junction", "missing_slots")
 READ_FIELDS = (
-    "id", "comparison", "teacher_eligible", "structure_eligible", "path_relation",
+    "id", "class", "class_reason", "teacher_raw_class", "structure_raw_class",
+    "switch_detection", "switch_basis",
+    "comparison", "teacher_eligible", "structure_eligible", "path_relation",
     "strand_relation", "candidate_relation", "teacher_candidate_before_slot",
     "event_source", "event_path", "slot_edges_ref", "slot_edges",
     "missing_tile_spans", "mapped_deletion", "deletion_projections", "forward_loss_join",
@@ -69,12 +73,28 @@ class Event:
     read_cut_ranges: tuple = ()
     nominal_read_cut_ranges: tuple = ()
     split_edit_gain: int | None = None
+    structure_read_cut_ranges: tuple = ()
+    teacher_read_cut_ranges: tuple = ()
+    range_provenance: str = ""
+    junction_before_slot: int | None = None
+    junction_status: str = ""
+    certified_read_cut: int | None = None
+    junction_method: str = ""
+    observed_reason: str = ""
+    counted: bool = False
+    location_class: str = "insufficient_evidence"
+    position_source: str = "unlocated"
+    candidate_read_cut_ranges: tuple = ()
+    marker_bound_ranges: tuple = ()
+    position_strand: str = ""
+    position_system: str = "full_oriented_read_0based_interbase_inclusive"
+    candidate_junction_ranges: tuple = ()
+    candidate_interior_ranges: tuple = ()
 
-
-def _closed_ranges(positions):
-    """Encode sorted, distinct interbases without filling gaps."""
-    return tuple((int(part[0]), int(part[-1])) for part in
-                 np.split(positions, np.flatnonzero(np.diff(positions) != 1) + 1) if len(part))
+    def clear_positions(self, source):
+        self.position_source = source
+        self.location_class = "insufficient_evidence"
+        self.candidate_read_cut_ranges = self.candidate_junction_ranges = self.candidate_interior_ranges = ()
 
 
 def load_panel(design, teacher_ref, fragments):
@@ -274,6 +294,11 @@ class _PanelWords:
     """Forward full-core specificity, including competitors across slot boundaries."""
 
     def __init__(self, parents):
+        self.parents = parents
+        self.sequences = tuple(seq for p in parents.values()
+                               for seq in (p.full_seq, revcomp(p.full_seq)))
+        self.arm_size = lru_cache(maxsize=8192)(self._arm_size)
+        self.mosaic = lru_cache(maxsize=256)(self._mosaic)
         occurrences = Counter()
         for parent in parents.values():
             seq = parent.full_seq
@@ -295,6 +320,42 @@ class _PanelWords:
                 group = groups.setdefault((j, parent.full_seq[a:b]), len(groups) + 1)
                 self.rows.append(dict(parent=g, slot=j, allele_group=group,
                                       panel_unique_9mers=count))
+
+    def _mosaic(self, path, slots):
+        parts = [self.parents[path[bisect_right(slots, j + 1)]].fragments[j]
+                 for j in range(len(self.parents[path[0]].fragments))]
+        return b"".join(parts), (0, *accumulate(map(len, parts)))
+
+    def _arm_size(self, gene, edge, left, width):
+        """Shortest exact native context with one placement across both panel strands."""
+        seq = self.parents[gene].full_seq
+        limit = edge if left else len(seq) - edge
+
+        def unique(size):
+            word = seq[edge-size:edge] if left else seq[edge:edge+size]
+            seen = False
+            for target in self.sequences:
+                pos = target.find(word)
+                if pos >= 0:
+                    if seen or target.find(word, pos + 1) >= 0:
+                        return False
+                    seen = True
+            return seen
+
+        if width > limit:
+            return None
+        if unique(width):
+            return width
+        if not unique(limit):
+            return None
+        lo, hi = width + 1, limit
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if unique(mid):
+                hi = mid
+            else:
+                lo = mid + 1
+        return lo
 
 
 def _observations(core, raw, offset, genes, parents, masks):
@@ -610,7 +671,7 @@ class _MosaicLoss:
         if projection:
             return [projection]
         # A transfer with ambiguous endpoints excludes every touched slot.
-        return [parent.split_coords[j] for j in range(SLOTS)
+        return [parent.split_coords[j] for j in range(len(self.owners))
                 if self.edges[j] < self.envelope[1] and self.edges[j + 1] > self.envelope[0]]
 
     def candidates(self, path, parents, mosaic_masks, donor_masks, *, check_native=False):
@@ -630,12 +691,13 @@ class _MosaicLoss:
 def _mosaic_loss(call, parents):
     slots = call.switch_slots
     a, b = call.deletion_start, call.deletion_end
+    n = len(parents[call.parents[0]].fragments) if call.parents else 0
     if (not call.parents or a is None or b is None or len(slots) + 1 != len(call.parents)
-            or any(j is None or not 2 <= j <= SLOTS for j in slots)
+            or any(j is None or not 2 <= j <= n for j in slots)
             or tuple(sorted(set(slots))) != slots):
         return None
     switches = tuple(j - 1 for j in slots)
-    owners = tuple(call.parents[bisect_right(switches, j)] for j in range(SLOTS))
+    owners = tuple(call.parents[bisect_right(switches, j)] for j in range(n))
     parts = [parents[g].fragments[j] for j, g in enumerate(owners)]
     edges = (0, *accumulate(map(len, parts)))
     if not 0 <= a < b <= edges[-1] or b - a < MIN_LOSS:
@@ -1023,7 +1085,7 @@ def _single_loss_challenge(core, parents, residual, diagnostics):
     return False
 
 
-def integrate(read, t, s, parents, footprints, teacher=None, panel_words=None):
+def _localize(read, t, s, parents, footprints, teacher, panel_words):
     tpos = t.chimeric
     spos = s.label in LOCAL_POSITIVE
     te = t.status in TEACHER_ELIGIBLE
@@ -1039,7 +1101,7 @@ def integrate(read, t, s, parents, footprints, teacher=None, panel_words=None):
         if ordered:
             relation = "same_ordered_path" if tp == sp else "competing_ordered_paths"
         else:
-            relation = ("unordered_compatible" if set(tp) <= set(sp)
+            relation = ("unordered_compatible" if len(set(tp)) == 2 and set(tp) <= set(sp)
                         else "competing_parent_sets")
     elif tpos or spos:
         relation = "single_parent_vs_switch" if te and se else "other_abstains"
@@ -1060,6 +1122,15 @@ def integrate(read, t, s, parents, footprints, teacher=None, panel_words=None):
     candidate_relation = "unassessed"
     if ordered and spos and tp == sp and before and s.switch_slot is not None:
         candidate_relation = "agree" if before == s.switch_slot else "different_slots"
+    if ordered and spos and s.reason == "supported":
+        j = t.junction
+        if (footprints[tp[0]][j - 1][1] == parents[tp[0]].split_coords[j][0]
+                and footprints[tp[1]][j][0] == parents[tp[1]].split_coords[j][0]):
+            matches = [slot for i, slot in enumerate(s.switch_slots) if sp[i:i + 2] == tp]
+            if matches:
+                candidate_relation = "agree" if j + 1 in matches else "different_slots"
+                if len(sp) > 2 and candidate_relation == "agree":
+                    relation = "ordered_subpath"
     name = (path or s.parents or (t.best_gene or next(iter(parents)),))[0]
     coords = parents[name].split_coords
     edges = [x for x, _ in coords] + [coords[-1][1]]
@@ -1070,7 +1141,9 @@ def integrate(read, t, s, parents, footprints, teacher=None, panel_words=None):
                for g, p in parents.items()):
             missing.append((j, *span))
     deletion = ()
-    loss = _mosaic_loss(s, parents)
+    refined = spos and s.reason == "within_fragment_switch"
+    refined_loss = refined and s.label == "deletion_recombination"
+    loss = None if refined else _mosaic_loss(s, parents)
     gapped_pair = t.status == "gapped_chimera"
     genes = tuple(dict.fromkeys(tp if gapped_pair else path))
     teacher_single = (t.best_gene,) if te and not tpos and t.best_gene else ()
@@ -1090,9 +1163,9 @@ def integrate(read, t, s, parents, footprints, teacher=None, panel_words=None):
                deletion_projections=[(g, *projections[g]) for g in dict.fromkeys((*s.parents, *tp))
                                      if projections.get(g)],
                forward_loss_join=None, loss_join_ranges=[], loss_join_count=None, loss_exterior_support=[],
-               loss_join_status="unmapped" if loss else "",
+               loss_join_status="unmapped" if loss or refined_loss else "",
                loss_start_range=(loss.starts[0], loss.starts[-1]) if loss else (),
-               loss_length=loss.gap[1] - loss.gap[0] if loss else None,
+               loss_length=loss.gap[1] - loss.gap[0] if loss else (s.deletion_bp if refined_loss else None),
                loss_placement_count=len(loss.starts) if loss else None)
     row.update(("teacher_" + k, getattr(t, k)) for k in TEACHER_FIELDS)
     row.update(("structure_" + k, v) for k, v in asdict(s).items())
@@ -1155,7 +1228,28 @@ def integrate(read, t, s, parents, footprints, teacher=None, panel_words=None):
     brackets = None
     read_brackets = None
     event_reasons = None
-    if s.label.startswith("deletion") or t.status in {"gapped_chimera", "internal_deletion"}:
+    if refined:
+        event = Event(read.read_id, 1, source, relation, path[0], path[1],
+                      reason="within_fragment_cut_unlocalized")
+        if not core or anchor != "structure" or direction != s.strand or strand == "conflict":
+            event.reason = "unresolved_anchors_or_strand"
+        elif t.missing_slots:
+            event.reason = "unassessed_missing_tile_overlap"
+        elif s.switch_core_ranges:
+            event.reason = "within_fragment_switch"
+            event.coordinate_system = "forward_read"
+            event.coordinate_ref = read.read_id
+            event.strand = direction
+            event.read_cut_ranges = tuple((offset + lo, offset + hi) for lo, hi in s.switch_core_ranges)
+            if len(event.read_cut_ranges) == 1:
+                event.resolution = "bracket"
+                lo, hi = event.read_cut_ranges[0]
+                event.cut_lo = event.read_cut_lo = lo
+                event.cut_hi = event.read_cut_hi = hi
+            else:
+                event.resolution = "cut_set"
+        return row, [event]
+    elif s.label.startswith("deletion") or t.status in {"gapped_chimera", "internal_deletion"}:
         reason = "gapped_read"
         # Retain only local candidates strictly outside a definite loss and
         # the teacher's mapped missing-tile footprints. Native calls remain in reads.tsv.
@@ -1314,6 +1408,8 @@ def integrate(read, t, s, parents, footprints, teacher=None, panel_words=None):
             event.nominal_read_cut_ranges = tuple((offset + lo, offset + hi)
                                                   for lo, hi in read_brackets[i].nominal)
             event.split_edit_gain = read_brackets[i].gain
+            event.candidate_read_cut_ranges = event.read_cut_ranges
+            event.position_source = "retained_alignment_minimizers"
         elif read_brackets and read_brackets[i] is not None:
             lo, hi, left, right = read_brackets[i]
             event.resolution = "bracket"
@@ -1336,12 +1432,416 @@ def integrate(read, t, s, parents, footprints, teacher=None, panel_words=None):
     return row, events
 
 
+def _union_ranges(a, b):
+    """Union of closed interbase components, preserving unsupported holes."""
+    result = []
+    for lo, hi in sorted((*a, *b)):
+        if result and lo <= result[-1][1] + 1:
+            result[-1] = (result[-1][0], max(result[-1][1], hi))
+        else:
+            result.append((lo, hi))
+    return tuple(result)
+
+
+def _fuse_marker(event, marker):
+    structural, teacher = event.read_cut_ranges, marker.read_cut_ranges
+    if structural and not any(a <= d and c <= b for a, b in structural for c, d in teacher):
+        return replace(event, reason="discordant_localizations", resolution="unknown",
+                       read_cut_ranges=(), cut_lo=None, cut_hi=None, read_cut_lo=None,
+                       read_cut_hi=None, structure_read_cut_ranges=structural,
+                       teacher_read_cut_ranges=teacher, range_provenance="discordant")
+    primary = _union_ranges(structural, teacher)
+    result = replace(marker, path_relation=event.path_relation,
+                     structure_read_cut_ranges=structural, teacher_read_cut_ranges=teacher,
+                     read_cut_ranges=primary, range_provenance="structure+teacher" if structural else "teacher")
+    if primary != teacher:
+        # The marker's native bounds describe only its own component.
+        result.left_design_bound = result.right_design_bound = None
+        result.left_slot_x = result.right_slot_x = result.slot_first = result.slot_last = None
+        result.cut_lo = result.cut_hi = result.read_cut_lo = result.read_cut_hi = None
+        result.resolution = "cut_set"
+        if len(primary) == 1:
+            result.resolution = "bracket"
+            result.cut_lo = result.read_cut_lo = primary[0][0]
+            result.cut_hi = result.read_cut_hi = primary[0][1]
+    return result
+
+
+def _junction(event, raw, parents, panel):
+    ranges = event.read_cut_ranges
+    if not ranges:
+        return None, "unlocated"
+    if len(ranges) != 1 or ranges[0][0] != ranges[0][1]:
+        return None, "multiple_possible_cuts"
+    cut = ranges[0][0]
+    if not WORD <= cut <= len(raw) - WORD:
+        return None, "insufficient_junction_flanks"
+    # Each adjacent word must identify its donor, position and orientation.
+    slots = []
+    for gene, word, end in ((event.left_parent, raw[cut-WORD:cut], WORD),
+                            (event.right_parent, raw[cut:cut+WORD], 0)):
+        if (b"N" in word or panel.specific.get(word) != gene
+                or raw.find(word) != raw.rfind(word)
+                or any(revcomp(word) in p.full_seq for p in parents.values())):
+            return None, "ambiguous_junction_flank"
+        parent = parents[gene]
+        bp = _parent_words(parent.full_seq)[word] + end
+        slots.append(next((i for i, (a, _) in enumerate(parent.split_coords) if a == bp), None))
+    j, other = slots
+    if not j or j != other:
+        return None, "flanks_do_not_map_to_same_junction"
+    left, right = parents[event.left_parent], parents[event.right_parent]
+    a, b = left.fragments[j-1:j+1]
+    c, d = right.fragments[j-1:j+1]
+    if a[-1] == c[-1] or b[0] == d[0]:
+        return None, "movable_junction"
+    # Across both neighboring alleles, every optimal homology path must
+    # traverse the two edges together. A tied gap at either edge fails.
+    x, y = _homologous_cuts(a + b, c + d)
+    if np.any((x == len(a)) != (y == len(c))):
+        return None, "ambiguous_junction_homology"
+    return j + 1, "certified"
+
+
+def _certify_read(raw, lo, hi, call, parents, panel, events, masks, loss=None, loss_joins=(),
+                  *, families=False):
+    """Condition exact local split tests on the complete supported raw path."""
+    from edlib import align
+    from .structure import _Fit, _core_cut_sites
+
+    slots = call.switch_slots
+    if (call.reason != "supported" or call.label not in LOCAL_POSITIVE
+            or not slots or len(slots) != len(events) or len(call.parents) != len(slots) + 1
+            or call.strand not in ("+", "-") or lo is None or hi is None
+            or not 0 <= lo < hi <= len(raw)):
+        return
+    n = len(parents[call.parents[0]].fragments)
+    if (any(j is None or not 2 <= j <= n for j in slots)
+            or tuple(sorted(set(slots))) != slots):
+        return
+    if (call.label == "deletion_recombination") != (loss is not None):
+        return
+    template, edges = panel.mosaic(call.parents, slots)
+    a, b = loss.gap if loss else (0, 0)
+    retained = template[:a] + template[b:]
+    core = raw[lo:hi]
+    cuts = [edges[j - 1] for j in slots]
+    run_edges = [0, *cuts, len(template)]
+    proofs = []
+    for i, (j, cut, event) in enumerate(zip(slots, cuts, events)):
+        left, right = call.parents[i:i + 2]
+        if ((left, right) != (event.left_parent, event.right_parent)
+                or event.candidate_before_slot not in (None, j)
+                or event.strand not in ("", call.strand)
+                or event.reason in {"discordant_localizations", "opposing_retained_markers",
+                                    "conflicting_read_markers", "loss_between_retained_flanks",
+                                    "unseparated_retained_middle", "uncertain_loss_projection",
+                                    "ambiguous_retained_cuts", "ambiguous_retained_switch_mapping"}
+                or (event.split_edit_gain is not None and (event.split_edit_gain or
+                    event.read_cut_ranges != event.nominal_read_cut_ranges))
+                or event.reason.startswith(("competitive_", "poor_"))):
+            event.observed_reason = "conflicting_path_evidence"
+            continue
+        legacy, _ = _junction(event, raw, parents, panel)
+        if legacy is not None and legacy != j:
+            event.observed_reason = "discordant_junction"
+            continue
+        width = WORD if legacy == j else 20
+        p, q = parents[left], parents[right]
+        x, y = p.split_coords[j - 1][0], q.split_coords[j - 1][0]
+        first = last = 0
+        movable = p.full_seq[x-1] == q.full_seq[y-1] or p.full_seq[x] == q.full_seq[y]
+        if b"N" in p.full_seq[x-1:x+1] + q.full_seq[y-1:y+1] or (movable and not families):
+            event.observed_reason = "movable_junction"
+            continue
+        if movable:
+            first, last = equivalent_offsets(p.full_seq, x, q.full_seq, y)
+            # An ambiguous base cannot delimit an equivalence tract.
+            if any(u+first <= 0 or u+last >= len(seq) or
+                   seq[u+first-1:u+last+1].strip(b"ACGT")
+                   for seq, u in ((p.full_seq, x), (q.full_seq, y))):
+                continue
+        # At the nominated split each arm has one native panel placement.
+        # Any cut farther right must include the first opposing base on the
+        # left copy. Any cut farther left must include the last opposing
+        # base on the right copy. This exhausts exact splits at arbitrary
+        # donor endpoints, including a continuous copy of the whole word.
+        lsize = panel.arm_size(left, x + first, True, width)
+        rsize = panel.arm_size(right, y + last, False, width)
+        if lsize is not None and rsize is not None:
+            lsize -= first
+            rsize += last
+        if (lsize is None or rsize is None or cut - lsize < run_edges[i]
+                or cut + rsize > run_edges[i + 2]):
+            event.observed_reason = "ambiguous_donor_context"
+            continue
+        if (any(u <= x and x - lsize < v for u, v in masks.get(left, ()))
+                or any(u < y + rsize and y <= v for u, v in masks.get(right, ()))
+                or (loss and cut - lsize <= loss.envelope[1] and loss.envelope[0] <= cut + rsize)):
+            event.observed_reason = "masked_junction_context"
+            continue
+        if movable and any(a <= u+last and u+first <= bnd
+                           for gene, u in ((left, x), (right, y)) for a, bnd in masks.get(gene, ())):
+            continue
+        arm1, arm2 = p.full_seq[x-lsize:x], q.full_seq[y:y+rsize]
+        word = arm1 + arm2
+        start = raw.find(word)
+        seam = word if movable else arm1[-width:] + arm2[:width]
+        if (start < lo or start + len(word) > hi or word.strip(b"ACGT")
+                or raw.find(seam) != raw.rfind(seam) or revcomp(seam) in raw
+                or any(seam in seq for seq in panel.sequences)
+                or raw.find(arm1) != raw.rfind(arm1) or raw.find(arm2) != raw.rfind(arm2)):
+            event.observed_reason = "absent_or_repeated_read_context"
+            continue
+        if any(u <= start + len(word) and start <= v for u, v in loss_joins):
+            event.observed_reason = "masked_junction_context"
+            continue
+        pos = start + lsize
+        evidence = (event.read_cut_ranges, event.structure_read_cut_ranges,
+                    event.teacher_read_cut_ranges, event.nominal_read_cut_ranges)
+        if any(ranges and not all(any(u <= pos+d <= v for u, v in ranges)
+                                  for d in range(first, last+1)) for ranges in evidence):
+            event.observed_reason = "discordant_localizations"
+            continue
+        m = cut - (b - a if cut > b else 0)
+        edits = call.residual_edits
+        if edits is None:
+            edits = align(core, retained)["editDistance"]
+        # Anchor the whole exact crop on an optimal retained alignment. Also
+        # require every optimal projection of the native cut to agree.
+        before = align(core[:start-lo], retained[:m-lsize])["editDistance"]
+        after = align(core[pos+rsize-lo:], retained[m+rsize:])["editDistance"]
+        fit = _Fit(edits, edits, None, "")
+        offsets = range(first, last + 1)
+        if before + after != edits or any(
+                _core_cut_sites(align, core, retained, fit, {m+d}, (0, len(retained)))
+                != {pos-lo+d} for d in offsets):
+            event.observed_reason = "ambiguous_read_projection"
+            continue
+        if movable:
+            if any((k < i and other.read_cut_ranges[-1][1] >= start)
+                   or (k > i and other.read_cut_ranges[0][0] <= start+len(word))
+                   for k, other in enumerate(events) if other.read_cut_ranges):
+                continue
+            event.candidate_junction_ranges, event.candidate_interior_ranges = typed_ranges(
+                (pos+d, native_location(p, x+d), native_location(q, y+d)) for d in offsets)
+            if event.candidate_junction_ranges and event.candidate_interior_ranges:
+                event.location_class = "junction_or_interior"
+            event.candidate_read_cut_ranges = ((pos+first, pos+last),)
+            event.position_source = "exact_mosaic_equivalence"
+            proofs.append((event, start, pos + rsize))
+            continue
+        event.certified_read_cut = pos
+        event.junction_before_slot = j
+        event.junction_status = "certified"
+        event.junction_method = "singleton_flanks" if legacy else "observed_native_arms"
+        event.observed_reason = "unique_exact_split"
+        proofs.append((event, start, pos + rsize))
+    for (first, _, end), (second, start, _) in zip(proofs, proofs[1:]):
+        if end > start:
+            for event in (first, second):
+                event.junction_before_slot = event.certified_read_cut = None
+                event.junction_method = ""
+                event.junction_status = event.observed_reason = "unseparated_junctions"
+                event.clear_positions("unlocated")
+
+
+def _official(row, events, call, teacher):
+    if call.label == "unresolved":
+        return "unknown", "structure_unresolved"
+    # A negative single-split detector does not challenge the two-switch
+    # model. The path and both event certificates are still checked below.
+    if row["path_relation"] == "single_parent_vs_switch":
+        if (teacher.chimeric or call.label not in LOCAL_POSITIVE or len(call.switch_slots) != 2
+                or (teacher.best_gene and teacher.best_gene not in call.parents)):
+            return "unknown", "discordant_callers"
+    if row["strand_relation"] == "conflict" or row["path_relation"] in {
+            "competing_ordered_paths", "competing_parent_sets",
+            "different_single_parents"} or row["candidate_relation"] == "different_slots":
+        return "unknown", "discordant_callers"
+    if call.label in {"intact", "deletion_only"}:
+        if events or teacher.chimeric:
+            return "unknown", "conflicting_switch_evidence"
+        if teacher.status == "internal_deletion" and call.label == "intact":
+            return "unknown", "discordant_loss"
+        return call.label, "single_parent"
+    if (call.label not in LOCAL_POSITIVE or not events or len(events) != len(call.parents) - 1
+            or len(events) != len(call.switch_slots)):
+        return "unknown", "incomplete_path"
+    for i, event in enumerate(events):
+        if (event.left_parent, event.right_parent) != call.parents[i:i+2]:
+            return "unknown", "discordant_event_path"
+        if event.junction_before_slot is None:
+            return "unknown", event.observed_reason or event.junction_status
+        if any(slot is not None and slot != event.junction_before_slot
+               for slot in (call.switch_slots[i], event.candidate_before_slot,
+                            row["teacher_candidate_before_slot"] if len(events) == 1 else None)):
+            return "unknown", "discordant_junction"
+    return call.label, "all_junctions_certified"
+
+
+def _location_disputed(row):
+    return (row["strand_relation"] == "conflict" or row["candidate_relation"] == "different_slots"
+            or row["path_relation"] in {"competing_ordered_paths", "competing_parent_sets"})
+
+
+def _report_switches(row, events, call, teacher, raw, parents):
+    state, basis = detection(call, teacher.chimeric)
+    row.update(switch_detection=state, switch_basis=basis)
+    start, stop = row["forward_core_start"], row["forward_core_end"]
+    remaining = dict(enumerate(zip(call.parents, call.parents[1:]), 1)) if state == "detected" else {}
+    for event in events:
+        event.position_strand = row["evidence_strand"]
+        event.counted = remaining.get(event.index) == (event.left_parent, event.right_parent)
+        if event.counted:
+            del remaining[event.index]
+        if event.teacher_read_cut_ranges:
+            event.marker_bound_ranges = event.teacher_read_cut_ranges
+        elif call.reason != "within_fragment_switch" and event.resolution == "bracket":
+            event.marker_bound_ranges = event.read_cut_ranges
+        if not event.counted:
+            event.clear_positions("diagnostic_only")
+            continue
+        retained = (event.position_source == "retained_alignment_minimizers"
+                    and event.reason in {"independent_distal_switch", "conditional_retained_optimal_cuts"}
+                    and event.strand == call.strand
+                    and event.candidate_before_slot in (None, call.switch_slots[event.index-1]))
+        if (_location_disputed(row) or event.reason == "discordant_localizations"
+                or event.observed_reason in {"discordant_localizations", "unseparated_junctions"}
+                or (event.position_source == "retained_alignment_minimizers" and not retained)
+                or (event.observed_reason == "conflicting_path_evidence" and not retained)):
+            event.clear_positions("conflicting_evidence")
+            continue
+        if event.certified_read_cut is not None:
+            pos = event.certified_read_cut
+            event.location_class = "junction_only"
+            event.candidate_read_cut_ranges = event.candidate_junction_ranges = ((pos, pos),)
+            event.candidate_interior_ranges = ()
+            event.position_source = event.junction_method
+            continue
+        if event.position_source == "exact_mosaic_equivalence" or retained:
+            continue
+        event.clear_positions("marker_bracket_only" if event.marker_bound_ranges else "unlocated")
+        if row["anchor_source"] != "structure" or start is None or stop is None:
+            continue
+        if teacher.missing_slots or len(call.parents) != 2:
+            continue
+        left, right = (parents[g] for g in call.parents)
+        core = raw[start:stop]
+        if call.reason == "within_fragment_switch":
+            ranges = event.structure_read_cut_ranges
+            edits, loss = call.residual_edits, call.deletion_bp
+            source = "refined_alignment_minimizers"
+        elif (call.label == "recombination_only" and call.reason == "supported"
+              and event.marker_bound_ranges and call.residual_edits):
+            # The markers support the ordered pair. Challenge the nominal
+            # template with every anchored split, including disjoint minima.
+            costs = (_prefix_profile(core, left.full_seq)
+                     + _prefix_profile(core[::-1], right.full_seq[::-1])[::-1])
+            edits, loss = int(costs.min()), 0
+            if edits >= call.residual_edits:
+                continue
+            cuts = np.flatnonzero(costs == edits) + start
+            ranges = _closed_ranges(cuts)
+            source = "anchored_alignment_minimizers"
+        else:
+            continue
+        if not ranges:
+            continue
+        if event.marker_bound_ranges and any(
+                not any(a <= lo and hi <= b for a, b in event.marker_bound_ranges)
+                for lo, hi in ranges):
+            event.position_source = "conflicting_evidence"
+            continue
+        event.candidate_read_cut_ranges = ranges
+        event.position_source = source
+        if source == "anchored_alignment_minimizers" and not fixed_nominal_seam(core, left, right, call, event):
+            continue
+        junction, interior = split_candidate_types(core, ranges, start, left, right, edits, loss)
+        event.candidate_junction_ranges, event.candidate_interior_ranges = junction, interior
+        if interior:
+            event.location_class = "junction_or_interior" if junction else "interior_only"
+    if remaining:
+        raise ValueError(f"Missing ordered structural events for {row['id']}")
+
+
+def integrate(read, t, s, parents, footprints, teacher=None, panel_words=None):
+    panel = panel_words or _PanelWords(parents)
+    row, events = _localize(read, t, s, parents, footprints, teacher, panel)
+    direction = row["evidence_strand"]
+    raw = revcomp(read.sequence) if direction == "-" else read.sequence
+    if s.reason == "within_fragment_switch" and len(events) == 1:
+        event = events[0]
+        event.structure_read_cut_ranges = event.read_cut_ranges
+        event.range_provenance = "structure" if event.read_cut_ranges else ""
+        if (teacher is not None and row["path_relation"] == "same_ordered_path"
+                and row["strand_relation"] == "agree" and row["anchor_source"] == "structure"
+                and not t.missing_slots):
+            lo, hi = row["forward_core_start"], row["forward_core_end"]
+            first, last = (parents[g] for g in s.parents)
+            if (_terminal_support(raw, raw[lo:hi], lo, first, last)
+                    and not _terminal_support(revcomp(raw), revcomp(raw[lo:hi]), len(raw)-hi, first, last)):
+                independent, markers = _localize(read, t, StructureCall("unresolved", ""), parents,
+                                                 footprints, teacher, panel)
+                if (independent["anchor_source"] == "teacher" and independent["evidence_strand"] == direction
+                        and len(markers) == 1 and markers[0].read_cut_ranges
+                        and markers[0].coordinate_ref == read.read_id and markers[0].strand == direction
+                        and (markers[0].left_parent, markers[0].right_parent) == s.parents):
+                    events[0] = _fuse_marker(event, markers[0])
+                    row["event_source"] = events[0].source
+    for event in events:
+        _, status = _junction(event, raw, parents, panel)
+        event.junction_status = "uncertified" if status == "certified" else status
+    if (s.label in LOCAL_POSITIVE and s.reason == "supported"
+            and row["anchor_source"] == "structure" and direction == s.strand
+            and not _location_disputed(row)):
+        masks = {g: [footprints[g][j - 1] for j in t.missing_slots or ()]
+                 for g in set(s.parents)}
+        loss = _mosaic_loss(s, parents) if s.label == "deletion_recombination" else None
+        if loss and row["loss_join_status"] in {"supported", "supported_bounded_flanks"}:
+            for g in masks:
+                span = loss.projected_envelope(parents[g], parents)
+                masks[g].extend(loss.donor_loss_masks(parents[g], span))
+        elif loss:
+            loss = None
+        _certify_read(raw, row["forward_core_start"], row["forward_core_end"], s,
+                      parents, panel, events, masks, loss, row["loss_join_ranges"])
+        if any(e.observed_reason == "movable_junction" for e in events):
+            probes = [replace(e) for e in events]
+            _certify_read(raw, row["forward_core_start"], row["forward_core_end"], s,
+                          parents, panel, probes, masks, loss, row["loss_join_ranges"], families=True)
+            for event, probe in zip(events, probes):
+                if probe.candidate_read_cut_ranges:
+                    event.candidate_read_cut_ranges = probe.candidate_read_cut_ranges
+                    event.candidate_junction_ranges = probe.candidate_junction_ranges
+                    event.candidate_interior_ranges = probe.candidate_interior_ranges
+                    event.position_source = probe.position_source
+                    event.location_class = probe.location_class
+    row["class"], row["class_reason"] = _official(row, events, s, t)
+    _report_switches(row, events, s, t, raw, parents)
+    row.update(teacher_raw_class=t.status, structure_raw_class=s.label)
+    return row, events
+
+
 def _write(writer, row):
     writer.writerow({k: json.dumps(v, ensure_ascii=False) if isinstance(v, (tuple, list))
                      else int(v) if isinstance(v, bool) else v for k, v in row.items()})
 
 
 def run(args):
+    engine = getattr(args, "engine", "legacy")
+    if engine != "qc" and any(getattr(args, k, None) is not None
+                              for k in ("qc_stage", "qc_profile", "sample_metadata")):
+        raise ValueError("--qc-stage, --qc-profile and --sample-metadata require --engine qc")
+    if engine in ("mosaic", "qc") and (engine == "qc" or not getattr(args, "qc_only", False)):
+        from .mosaic_output import run as run_mosaic
+        return run_mosaic(args)
+    if getattr(args, "qc_only", False):
+        raise ValueError("--qc-only requires --engine qc")
+    if engine != "legacy":
+        raise ValueError("Unknown breakpoint engine")
+    if getattr(args, "calibration", None) is not None or getattr(args, "workers", 1) != 1:
+        raise ValueError("--calibration and parallel --workers require --engine mosaic")
     out = args.out
     if out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
         raise ValueError("--out must be a new or empty directory")
@@ -1359,6 +1859,11 @@ def run(args):
             panel.writeheader()
             panel.writerows(panel_words.rows)
         (stage / "evidence_legend.txt").write_text(
+            "Use reads.switch_detection for ancestry, events.location_class and "
+            "candidate_read_cut_ranges for counted event locations, and summary.tsv for totals. "
+            "Marker bounds are constraints. The legacy strict read label is class. Teacher/Professor calls, "
+            "structure_label and their comparison describe raw detection. Historical HMM "
+            "posteriors measure support for the HMM class. Event tracks include unknown reads.\n"
             "Panel band: reference / observed, in the listed donor order within each slot.\n"
             "Reference: panel_unique_9mers in panel_slots.tsv counts maximum nonoverlapping "
             "9-mers unique across the complete forward panel. A top rule and '=' identify a shared allele; "
@@ -1377,6 +1882,7 @@ def run(args):
             "Sum hi-lo for width, or hi-lo+1 for the number of interbases. "
             "Dots below the grid count nominee-conditioned words. "
             "These counts and intervals have no probability scale.\n", encoding="utf-8")
+        read_counts, event_counts = Counter(), Counter()
         ids = sqlite3.connect(Path(tmp) / "ids.sqlite")
         try:
             ids.execute("CREATE TABLE reads (id TEXT PRIMARY KEY) WITHOUT ROWID")
@@ -1395,8 +1901,15 @@ def run(args):
                     s = caller.classify(read.sequence)
                     row, locations = integrate(read, t, s, parents, footprints, teacher, panel_words)
                     _write(reads, row)
+                    read_counts[row["switch_detection"]] += 1
                     for event in locations:
                         _write(events, asdict(event))
+                        if event.counted:
+                            event_counts[event.location_class] += 1
+            with (stage / "summary.tsv").open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+                writer.writerow(("unit", "category", "count", "denominator"))
+                writer.writerows(summary_rows(read_counts, event_counts))
         finally:
             ids.close()
         if args.plot:
@@ -1414,6 +1927,15 @@ def main(argv=None):
     parser.add_argument("--teacher-ref", required=True)
     parser.add_argument("--teacher-fragments", required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--engine", choices=("legacy", "mosaic", "qc"), default="legacy")
+    parser.add_argument("--qc-profile", type=Path, help="single-parent control profile")
+    parser.add_argument("--qc-stage", choices=("audit", "endpoint", "weighted", "robust", "chain"),
+                        help="QC stage (default robust)")
+    parser.add_argument("--sample-metadata", action="append", metavar="KEY=LABEL",
+                        help="record a supplied sample label in QC provenance (repeatable)")
+    parser.add_argument("--qc-only", action="store_true", help="write QC tables and provenance only")
+    parser.add_argument("--calibration", type=Path, help="mosaic calibration JSON")
+    parser.add_argument("--workers", type=int, default=1, help="mosaic worker processes")
     parser.add_argument("--plot", action="store_true", help="write fragments.svg")
     parser.add_argument("--page", type=int, default=1, help="1-based plot page")
     parser.add_argument("--rows", type=int, default=20, help="reads per plot page")

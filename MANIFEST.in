@@ -4,15 +4,46 @@ global-exclude *
 include LICENSE MANIFEST.in README.md pyproject.toml
 include src/recomb_eval/*.py
 include scripts/run_recomb_eval.py scripts/plot_assembly_dashboard.py
+include scripts/mosaic_checks.py scripts/mosaic_study.py scripts/mosaic_outputs.py
+include scripts/mosaic_generate.py scripts/mosaic_stats.py
+include scripts/mosaic_evidence.py
 include examples/generate_synthetic_demo.py
 include docs/design_manifest_schema.md docs/metrics_reference.md
 include docs/breakmap.md docs/structural_calls.md
+include docs/mosaic.md docs/mosaic_study.md
 include analysis/exact_order.cpp
 include tests/test_recomb_eval.py tests/test_quality_consensus.py tests/test_topology_audit.py
 include tests/test_structure.py tests/test_breakmap.py tests/benchmark_structure.py
+include tests/test_mosaic.py tests/test_mosaic_output.py tests/test_within_fragment.py
+include tests/test_mosaic_candidates.py tests/test_mosaic_local.py
 include src/nanopore_recomb_eval.egg-info/PKG-INFO
 include src/nanopore_recomb_eval.egg-info/SOURCES.txt
 include src/nanopore_recomb_eval.egg-info/dependency_links.txt
 include src/nanopore_recomb_eval.egg-info/entry_points.txt
 include src/nanopore_recomb_eval.egg-info/requires.txt
 include src/nanopore_recomb_eval.egg-info/top_level.txt
+include docs/qc.md
+include tests/test_qc_engine.py tests/test_read_qc.py tests/test_qc_profile.py tests/test_qc_evidence.py
+include scripts/qc_stress.py
+include tests/test_qc_stress.py tests/test_qc_scoring.py
+include scripts/qc_negatives.py
+include tests/test_qc_negatives.py tests/test_slot_chain.py
+include tests/test_chain_intervals.py tests/test_qc_chain.py
+include scripts/bp_generate.py scripts/bp_benchmark.py docs/bp_joint.md docs/bp_calibrate.md docs/bp_protocol.md
+include tests/test_bp_generate.py tests/test_bp_benchmark.py tests/test_bp_local.py tests/test_bp_joint.py tests/test_bp_calibrate.py
+include src/recomb_eval/bp_lattice.cpp
+include docs/bp_junction.md docs/fusion.md docs/fusion_benchmark.tsv
+include scripts/bp_bridge_eval.py scripts/bp_gate_audit.py scripts/bp_junction_eval.py scripts/bp_junction_stress.py
+include scripts/bp_pair.py scripts/bp_path_eval.py scripts/bp_recovery_eval.py
+include scripts/calibrate_walk_points.py scripts/fit_walk_review.py scripts/order_holdout.py scripts/score_walk_low.py
+include tests/test_bp_bridge.py tests/test_bp_bridge_eval.py tests/test_bp_dual.py tests/test_bp_evidence.py
+include tests/test_bp_followup.py tests/test_bp_fusion.py tests/test_bp_fusion_cal.py tests/test_bp_fusion_tiles.py
+include tests/test_bp_gate_audit.py tests/test_bp_junction.py tests/test_bp_junction_eval.py tests/test_bp_junction_stress.py
+include tests/test_bp_lattice.py tests/test_bp_order_review.py tests/test_bp_pair.py
+include tests/test_bp_path.py tests/test_bp_path_eval.py tests/test_bp_ranges.py
+include tests/test_bp_recover.py tests/test_bp_recovery_eval.py tests/test_bp_rescue.py tests/test_bp_short_panel.py
+include tests/test_bp_walk.py tests/test_bp_walk_anchors.py tests/test_bp_walk_candidates.py
+include tests/test_bp_walk_cli.py tests/test_bp_walk_cut.py tests/test_bp_walk_ends.py
+include tests/test_bp_walk_low.py tests/test_bp_walk_points.py tests/test_bp_walk_refine.py tests/test_bp_walk_review.py
+include tests/test_bp_window.py tests/test_bp_window_cli.py
+include tests/test_order_holdout.py tests/test_score_walk_low.py

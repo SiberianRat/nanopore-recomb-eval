@@ -26,6 +26,14 @@ recomb-breakmap --fastq reads/ --design panel.tsv --teacher-ref cores.fa --teach
 
 Open `fragments.svg` to inspect individual reads. Join `events.tsv` to `reads.tsv` by `id` for the source calls, donor evidence and coordinate system of each interval. The [breakpoint guide](docs/breakmap.md) gives input formats, reverse-strand coordinate conversion and examples for plotting selected reads.
 
+Add `--engine mosaic` to compare mosaic detection with the strict legacy class on each read. The [mosaic guide](docs/mosaic.md) describes joint histories, uncertain event counts, calibration, parallel processing and the SVG cut tracks.
+
+The [mosaic study design](docs/mosaic_study.md) describes the validation strategy and interpretation of experimental results.
+
+## Read QC and breakpoint fusion in v0.4.1
+
+The [read QC guide](docs/qc.md) covers read-level evidence. The [fusion guide](docs/fusion.md) shows how to run the optional breakpoint stages and interpret their calls. The [synthetic benchmark](docs/fusion_benchmark.tsv) gives aggregate counts and denominators.
+
 ## Synthetic demo
 
 From the repository root, generate an experiment in a sibling directory. The default seed is 42. The generator creates eight six-fragment targets, one single-parent control, and two experimental samples with elevated switch probabilities at junctions 2 and 4. Each file contains 400 reads. The experimental samples also contain short and unoriented reads.

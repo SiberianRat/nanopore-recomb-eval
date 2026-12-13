@@ -7,7 +7,7 @@ from collections import defaultdict, deque
 from concurrent.futures import ProcessPoolExecutor
 import csv
 from dataclasses import astuple, dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 import gzip
 from itertools import accumulate, islice, product
 import json
@@ -56,6 +56,9 @@ class StructureCall:
     one_switch_score: int | None = None
     one_switch_residual_edits: int | None = None
     one_switch_search_limit: int | None = None
+    # Inclusive interbases in the forward-oriented core. Empty means unavailable.
+    switch_core_range: tuple[int, ...] = ()
+    switch_core_ranges: tuple[tuple[int, int], ...] = ()
 
 
 class _Ends:
@@ -235,6 +238,111 @@ def _retained(template, fit):
     return template[:start] + template[end:]
 
 
+def _edit_rows(a, b):
+    rows = [list(range(len(b) + 1))]
+    for i, base in enumerate(a, 1):
+        prev = rows[-1]
+        row = [i]
+        for j, other in enumerate(b, 1):
+            row.append(min(prev[j] + 1, row[-1] + 1, prev[j - 1] + (base != other)))
+        rows.append(row)
+    return rows
+
+
+@lru_cache(maxsize=256)
+def _homologous_cuts(left, right):
+    """Interbase pairs bordering aligned bases on minimum-edit allele alignments."""
+    n, m = len(left), len(right)
+    if left == right:
+        return tuple((i, i) for i in range(n + 1))
+    prefix = _edit_rows(left, right)
+    suffix = _edit_rows(left[::-1], right[::-1])
+    distance = prefix[n][m]
+    cuts = []
+    for i in range(n + 1):
+        for j in range(m + 1):
+            if prefix[i][j] + suffix[n - i][m - j] != distance:
+                continue
+            before = (i > 0 and j > 0 and prefix[i][j] ==
+                      prefix[i - 1][j - 1] + (left[i - 1] != right[j - 1]))
+            after = (i < n and j < m and suffix[n - i][m - j] ==
+                     suffix[n - i - 1][m - j - 1] + (left[i] != right[j]))
+            if before or after or (i, j) in ((0, 0), (n, m)):
+                cuts.append((i, j))
+    return tuple(cuts)
+
+
+def _closed_ranges(positions):
+    """Encode sorted, distinct interbases without filling gaps."""
+    return tuple((int(part[0]), int(part[-1])) for part in
+                 np.split(positions, np.flatnonzero(np.diff(positions) != 1) + 1) if len(part))
+
+
+def _core_cut_sites(align, core, template, fit, cuts, window):
+    """Project every candidate, or abstain if any candidate lacks localization."""
+    start, stop = window
+    if not cuts or min(cuts) <= start or max(cuts) >= stop:
+        return set()
+    if fit.gap:
+        if fit.edits:
+            return set()
+        a, b = fit.gap
+        loss = b - a
+        # Every one-base shift through a repeat preserves the retained
+        # sequence. The union of the closed loss spans is exactly [a, b].
+        while a and template[a - 1] == template[a + loss - 1]:
+            a -= 1
+        while b < len(template) and template[b] == template[b - loss]:
+            b += 1
+        if any(a <= cut <= b for cut in cuts):
+            return set()
+        return {cut if cut < a else cut - loss for cut in cuts}
+
+    edits = fit.edits
+    if not edits:
+        return set(cuts)
+    n = len(core)
+    delta = n - len(template)
+    # For displacement d = q - cut the two length discrepancies alone
+    # cost |d| + |delta - d|. Only search displacements within budget.
+    low_shift = (delta - edits + 1) // 2
+    high_shift = (delta + edits) // 2
+
+    def optimal_sites(cut):
+        prefix, suffix = template[:cut], template[cut:]
+        sites = set()
+        for q in range(max(0, cut + low_shift), min(n, cut + high_shift) + 1):
+            left_limit = edits - abs(len(suffix) - (n - q))
+            left = align(prefix, core[:q], mode="NW", task="distance", k=left_limit)["editDistance"]
+            if left < 0 or left > left_limit:
+                continue
+            remaining = edits - left
+            right = align(suffix, core[q:], mode="NW", task="distance", k=remaining)["editDistance"]
+            if right == remaining:
+                sites.add(q)
+        return sites
+
+    projected = set()
+    for cut in cuts:
+        sites = optimal_sites(cut)
+        if not sites:
+            return set()
+        projected.update(sites)
+    # A deleted base or an alternative gap placement in an ordinary NW
+    # alignment can map an interior cut onto the searched window's edge.
+    # Compute edge profiles only if their feasible bands can reach a site.
+    first, last = min(projected), max(projected)
+    if first <= start + high_shift:
+        edge = optimal_sites(start)
+        if not edge or first <= max(edge):
+            return set()
+    if last >= stop + low_shift:
+        edge = optimal_sites(stop)
+        if not edge or last >= min(edge):
+            return set()
+    return projected
+
+
 class StructureCaller:
     """Compile a normalized ReferenceSet once and classify independent raw reads."""
 
@@ -397,6 +505,97 @@ class StructureCaller:
             if other and other.edits <= fit.edits + 1:
                 yield cuts, other
 
+    def _refine_switch(self, core, path, cut, seed, info):
+        left, right = self.parents[path[0]], self.parents[path[-1]]
+        candidates = defaultdict(set)
+        edge_templates = set()
+        for slot in (cut - 1, cut):
+            p, q = left.split_coords[slot][0], right.split_coords[slot][0]
+            a, b = left.fragments[slot], right.fragments[slot]
+            if a == b:
+                seq = left.full_seq[:p] + right.full_seq[q:]
+                candidates[seq].update(range(p, p + len(a) + 1))
+                edge_templates.add(seq)
+                continue
+            for i, j in _homologous_cuts(a, b):
+                pos = p + i
+                seq = left.full_seq[:pos] + right.full_seq[q + j:]
+                candidates[seq].add(pos)
+                if ((slot == cut - 1 and (i == 0 or j == 0)) or
+                        (slot == cut and (i == len(a) or j == len(b)))):
+                    edge_templates.add(seq)
+
+        # The seed already beat the panel's deletion-aware single search on
+        # both metrics. Require a further gain on both. Keep enough headroom
+        # to detect a competing gap state with comparable retained-base cost.
+        best = seed.score - SWITCH_GAIN
+        fits = []
+        for seq, cuts in candidates.items():
+            fit = _fit(self.align, core, seq, best + GAP_COST + 1)
+            if fit:
+                fits.append((fit, seq, cuts))
+                best = min(best, fit.score)
+        winners = [item for item in fits if item[0].score == best]
+        if not winners:
+            return None
+        winner = winners[0][0]
+        if seed.edits - winner.edits < SWITCH_GAIN:
+            return None
+        for fit, _, _ in fits:
+            if fit.score <= best + 1 or fit.edits <= winner.edits + 1:
+                if bool(fit.gap) != bool(winner.gap) or fit.structural_loss != winner.structural_loss:
+                    return None
+
+        rivals = [[parent.full_seq for j, parent in enumerate(self.parents) if j != donor]
+                  for donor in (path[0], path[-1])]
+        sites = set()
+        complete = all(seq not in edge_templates for _, seq, _ in winners)
+        window_start = left.split_coords[cut - 1][0]
+        right_tail = len(right.full_seq) - right.split_coords[cut][1]
+        support = []
+        gap_lengths = set()
+        for fit, seq, cuts in winners:
+            a, b = fit.gap or (0, 0)
+            reason, matches = _alignment_evidence(fit, len(seq) - (b - a))
+            if reason:
+                return None
+            # _fit returns one gap state per sequence. Challenge the other
+            # state on the same mosaic when the length bound permits it.
+            delta = len(seq) - len(core)
+            if fit.gap:
+                if abs(delta) <= best + 1 and self.align(core, seq, k=best + 1)["editDistance"] >= 0:
+                    return None
+            elif delta + fit.edits + 1 >= MIN_GAP_FIT:
+                if _gap_fit(self.align, core, seq, fit.edits + 1) is not None:
+                    return None
+            # Only the prefix before the earliest cut and the suffix after
+            # the latest belong to their respective donors under every tie.
+            arms = ((0, min(cuts), rivals[0]), (max(cuts), len(seq), rivals[1]))
+            counts = _specific_words(seq, matches, fit.gap, arms)
+            if min(counts) < 2:
+                return None
+            support.append(counts)
+            if complete:
+                projected = _core_cut_sites(self.align, core, seq, fit, cuts,
+                                            (window_start, len(seq) - right_tail))
+                complete = bool(projected)
+                sites.update(projected)
+            gap_lengths.add(b - a)
+
+        ranges = _closed_ranges(sorted(sites)) if complete else ()
+        counts = tuple(map(min, zip(*support)))
+        gap_bp = None
+        if not winner.gap or (winner.edits == 0 and len(gap_lengths) == 1):
+            gap_bp = next(iter(gap_lengths))
+        return StructureCall(
+            "deletion_recombination" if winner.gap else "recombination_only",
+            "within_fragment_switch", parents=(left.construct_id, right.construct_id),
+            switch_slots=(None,), switch_core_ranges=ranges, distinct_parent_count=2,
+            switch_core_range=ranges[0] if len(ranges) == 1 else (),
+            left_specific_words=counts[0], right_specific_words=counts[1],
+            segment_specific_words=counts, deletion_bp=gap_bp,
+            **dict(info, fit_score=best, residual_edits=winner.edits))
+
     def classify(self, seq_bytes: bytes) -> StructureCall:
         if not isinstance(seq_bytes, bytes):
             raise TypeError("classify expects sequence bytes")
@@ -463,6 +662,10 @@ class StructureCaller:
         a, b = fit.gap or (0, 0)
         reason, matches = _alignment_evidence(fit, len(template) - (b - a))
         if reason:
+            if reason == "clustered_residual_edits" and len(switches) == 1:
+                refined = self._refine_switch(core, path, switches[0], fit, info)
+                if refined is not None:
+                    return refined
             return StructureCall("unresolved", reason, **info)
         gaps = [fit.gap]
         positions = [cut + 1 for cut in switches]
@@ -505,6 +708,60 @@ class StructureCaller:
                              deletion_start=a if fit.gap and not ambiguous_gap else None,
                              deletion_end=b if fit.gap and not ambiguous_gap else None, **info)
 
+    @cached_property
+    def _reporting_panel(self):
+        from .breakmap import _PanelWords
+
+        parents = {parent.construct_id: parent for parent in self.parents}
+        return parents, _PanelWords(parents)
+
+    def _reported_class(self, read_id, seq, call, evidence=None):
+        if call.label in {"intact", "deletion_only"}:
+            return call.label
+        from .breakmap import Event, LOCAL_POSITIVE, _certify_read, _loss_mapping, _mosaic_loss, refine
+
+        if call.label not in LOCAL_POSITIVE or call.reason != "supported":
+            return "unknown"
+        slots = call.switch_slots
+        if not slots or None in slots or len(call.parents) != len(slots) + 1:
+            return "unknown"
+        lo, hi = call.core_start, call.core_end
+        if call.strand not in ("+", "-") or lo is None or hi is None or not 0 <= lo < hi <= len(seq):
+            return "unknown"
+        raw = seq.upper()
+        if call.strand == "-":
+            raw = revcomp(raw)
+            lo, hi = len(raw) - hi, len(raw) - lo
+        parents, panel = self._reporting_panel
+        loss, windows, masks, joins = None, None, {}, ()
+        if call.label == "deletion_recombination":
+            loss = _mosaic_loss(call, parents)
+            if loss is None:
+                return "unknown"
+            _, joins, status = _loss_mapping(loss, raw[lo:hi], raw, lo, call)
+            if status != "supported":
+                return "unknown"
+            for g in set(call.parents):
+                span = loss.projected_envelope(parents[g], parents)
+                masks[g] = loss.donor_loss_masks(parents[g], span)
+        else:
+            windows, _ = refine(raw[lo:hi], [parents[g] for g in call.parents])
+        events = []
+        for i, slot in enumerate(slots):
+            ranges = ()
+            if windows:
+                start, end = windows[i]
+                ranges = ((lo + start, lo + end),)
+            events.append(Event(read_id, i + 1, "structure", "", *call.parents[i:i + 2],
+                                slot, read_cut_ranges=ranges))
+        _certify_read(raw, lo, hi, call, parents, panel, events, masks, loss, joins)
+        if evidence is not None:
+            evidence.extend(dict(index=e.index, junction_before_slot=e.junction_before_slot,
+                                 certified_read_cut=e.certified_read_cut, method=e.junction_method,
+                                 reason=e.observed_reason, read_cut_ranges=e.read_cut_ranges)
+                            for e in events)
+        return call.label if all(e.junction_before_slot for e in events) else "unknown"
+
 
 _worker_caller = None
 
@@ -514,13 +771,16 @@ def _initialize(refs):
     _worker_caller = StructureCaller(refs)
 
 
-def _row(read_id, call):
-    return (read_id, *(json.dumps(v, ensure_ascii=False) if isinstance(v, tuple) else v
-                       for v in astuple(call)))
+def _row(caller, read_id, seq):
+    call = caller.classify(seq)
+    evidence = []
+    official = caller._reported_class(read_id, seq, call, evidence)
+    return (read_id, official, *(json.dumps(v, ensure_ascii=False) if isinstance(v, tuple) else v
+                       for v in astuple(call)), json.dumps(evidence, ensure_ascii=False))
 
 
 def _batch(records):
-    return [_row(read_id, _worker_caller.classify(seq)) for read_id, seq in records]
+    return [_row(_worker_caller, read_id, seq) for read_id, seq in records]
 
 
 def _rows(refs, fastq, workers):
@@ -528,7 +788,7 @@ def _rows(refs, fastq, workers):
     if workers == 1:
         caller = StructureCaller(refs)
         for read_id, seq in records:
-            yield _row(read_id, caller.classify(seq))
+            yield _row(caller, read_id, seq)
         return
     batches = iter(lambda: list(islice(records, 64)), [])
     with ProcessPoolExecutor(workers, initializer=_initialize, initargs=(refs,)) as pool:
@@ -561,7 +821,8 @@ def main(argv=None):
         opener = gzip.open if out.suffix.lower() == ".gz" else open
         with opener(tmp_path, "wt", encoding="utf-8", newline="") as stream:
             writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
-            writer.writerow(("id", "class", *tuple(StructureCall.__dataclass_fields__)[1:]))
+            writer.writerow(("id", "class", "raw_class", *tuple(StructureCall.__dataclass_fields__)[1:],
+                             "junction_evidence"))
             writer.writerows(_rows(refs, args.fastq, args.workers))
         os.replace(tmp_path, out)
     finally:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nanopore-recomb-eval"
-version = "0.4.1"
+version = "0.5.0"
 description = "Read-level evaluation of DNA assembly topology and sequence fidelity"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,6 +21,7 @@ recomb-eval = "recomb_eval.cli:main"
 recomb-plot = "recomb_eval.plotting:main"
 recomb-structure = "recomb_eval.structure:main"
 recomb-breakmap = "recomb_eval.breakmap:main"
+recomb-pipeline = "recomb_eval.bp_pipeline_v3:main"
 
 [tool.setuptools]
 include-package-data = false
@@ -30,4 +31,4 @@ where = ["src"]
 include = ["recomb_eval"]
 
 [tool.setuptools.package-data]
-recomb_eval = ["bp_lattice.cpp"]
+recomb_eval = ["bp_lattice.cpp", "_native/*.so", "_native/*.dll"]

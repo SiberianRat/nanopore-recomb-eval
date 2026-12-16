@@ -63,8 +63,11 @@ class FusionTilesTests(unittest.TestCase):
 
     def test_invalid_evidence(self):
         good = [[0, 1]] * 15
+        self.assertEqual(len(tiles.build(call(), ["A", "B"], good[:-1])["leads"]), 14)
+        with self.assertRaisesRegex(ValueError, "expected 15 slots"):
+            tiles.build(call(), ["A", "B"], good[:-1], expected_slots=15)
         for genes, matrix in [
-            (["B", "A"], good), (["A", "A"], good), (["A", "B"], good[:-1]),
+            (["B", "A"], good), (["A", "A"], good), (["A", "B"], good[:1]),
             (["A", "B"], good[:-1] + [[0]]), (["A", "B"], good[:-1] + [[0, -1]]),
             (["A", "B"], good[:-1] + [[0, True]]), (["A", "B"], good[:-1] + [[0, 1.0]]),
         ]:

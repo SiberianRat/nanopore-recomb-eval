@@ -1,4 +1,7 @@
-"""Local and deletion-aware breakpoint sidecars for qc-stage chain."""
+"""This entry point is deprecated in favor of recomb_eval.bp_pipeline_v3.
+
+Local and deletion-aware breakpoint sidecars for qc-stage chain.
+"""
 
 import argparse
 import csv

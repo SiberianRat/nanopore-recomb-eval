@@ -12,7 +12,25 @@ recomb-eval --help
 recomb-plot --help
 ```
 
+For the unified pipeline, build the native library before installing the checkout with the structure dependencies.
+
+```console
+python scripts/build_native.py
+python -m pip install ".[structure]"
+recomb-pipeline --help
+```
+
 Use `python -m pip install .` for evaluation and summary tables alone. The two scripts in `scripts/` also run from a checkout with the dependencies installed.
+
+## Unified v0.5.0 pipeline (`recomb-pipeline`)
+
+Supply a design manifest and a FASTQ file to call recombination events, locate breakpoints and summarize structural deletions.
+
+```console
+recomb-pipeline --manifest design.tsv --fastq reads.fastq --out-dir results --self-calibrate --export-stats results/stats
+```
+
+Open `results/stats/recomb_stats_report.html` offline. See the [v0.5.0 pipeline guide](docs/pipeline_v050.md) for calibration options, tile input and IGV sessions.
 
 ## Read-level breakpoint map
 

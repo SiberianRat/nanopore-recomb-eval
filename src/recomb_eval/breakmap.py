@@ -1,4 +1,7 @@
-"""Read-level comparison of the external detector and the frozen structure caller."""
+"""This entry point is deprecated in favor of recomb_eval.bp_pipeline_v3.
+
+Read-level comparison of the external detector and the frozen structure caller.
+"""
 
 from __future__ import annotations
 

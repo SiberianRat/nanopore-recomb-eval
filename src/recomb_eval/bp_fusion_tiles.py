@@ -15,7 +15,7 @@ _HEADER = ("read", *_CALL_FIELDS, "missing")
 _DETECTOR = _CACHE = None
 
 
-def build(call, genes, matrix):
+def build(call, genes, matrix, *, expected_slots: int | None = None):
     """Keep the original call, including abundance-ranked parents on gapped reads."""
     genes = list(genes)
     if any(not isinstance(gene, str) or not gene for gene in genes):
@@ -29,8 +29,10 @@ def build(call, genes, matrix):
         if matrix is not None:
             raise ValueError(f"unexpected matrix for {call.status}")
         return record
-    if matrix is None or len(matrix) != 15 or len(genes) < 2:
-        raise ValueError("expected 15 slots and at least two genes")
+    if matrix is None or len(matrix) < 2 or len(genes) < 2:
+        raise ValueError("expected at least two slots and two genes")
+    if expected_slots is not None and len(matrix) != expected_slots:
+        raise ValueError(f"expected {expected_slots} slots")
     record["matrix"] = []
     indices = range(len(genes))
     for row in matrix:

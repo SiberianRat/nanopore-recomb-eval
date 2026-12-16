@@ -11,6 +11,7 @@ from pathlib import Path
 
 from . import bp_walk_cli as old
 from . import bp_walk_cut as cut
+from .params import resolve_params
 
 
 MODEL = None
@@ -19,25 +20,37 @@ MIN_COUNT = 12
 ERROR = tuple(min(.33, max(.0003, e)) for e in old._ERROR)
 
 
-def _arm(seq, qual, parent):
+def _error_table(cp):
+    if cp.prob_e_min == 0.0003 and cp.prob_e_max == 0.33:
+        return ERROR
+    return tuple(min(cp.prob_e_max, max(cp.prob_e_min, e)) for e in old._ERROR)
+
+
+def _arm(seq, qual, parent, cut_params=None):
     """Forward endpoint weights, scaled by a common log factor per row."""
     if len(seq) != len(qual):
         raise ValueError("arm sequence and quality lengths differ")
     if not seq:
         yield 0., {0: 1.}
         return
-    deletion = ERROR[qual[0]] / 4
-    row = {j: deletion ** j for j in range(min(7, len(parent)) + 1)}
+    cp = cut_params if cut_params is not None else resolve_params(None).cut_model
+    err = _error_table(cp)
+    drift = cp.drift
+    sub_div = cp.prob_sub_div
+    ins_div = cp.prob_ins_div
+    del_div = cp.prob_del_div
+    deletion = err[qual[0]] / del_div
+    row = {j: deletion ** j for j in range(min(drift, len(parent)) + 1)}
     scale = 0.
     yield scale, row
     for i, (base, q) in enumerate(zip(seq, qual), 1):
-        e = ERROR[q]
+        e = err[q]
         prev, row = row, {}
-        for j in range(max(0, i - 7), min(len(parent), i + 7) + 1):
-            value = prev.get(j, 0.) * (e / 12)
+        for j in range(max(0, i - drift), min(len(parent), i + drift) + 1):
+            value = prev.get(j, 0.) * (e / ins_div)
             if j:
-                sub = 1 - e if base == parent[j - 1] else e / 3
-                value += prev.get(j - 1, 0.) * sub + row.get(j - 1, 0.) * (e / 4)
+                sub = 1 - e if base == parent[j - 1] else e / sub_div
+                value += prev.get(j - 1, 0.) * sub + row.get(j - 1, 0.) * (e / del_div)
             row[j] = value
         peak = max(row.values(), default=0.)
         if peak:
@@ -69,16 +82,20 @@ def shifts(refs, event):
     return ("equivalent" if hi != lo else "local_unique"), lo, hi
 
 
-def _kind(delta):
-    return "return" if delta <= -25 else "skip" if delta >= 25 else "ordered"
+def _kind(delta, pf=None):
+    pf = pf if pf is not None else resolve_params(None).path_fusion
+    return "return" if delta <= pf.return_gap_threshold else "skip" if delta >= pf.skip_gap_threshold else "ordered"
 
 
-def _joint(left, right, kind):
+def _joint(left, right, kind, cut_params=None, pf=None):
     """Sum compatible endpoint pairs and their boundary-only subset."""
+    cp = cut_params if cut_params is not None else resolve_params(None).cut_model
+    pf = pf if pf is not None else resolve_params(None).path_fusion
+    mult = cp.boundary_prior_mult
     mass = boundary_mass = best = weighted_best = 0.
     pair = weighted_pair = None
     for l, la, lb, lw in left:
-        compatible = [(r, rb, rw) for r, ra, rb, rw in right if _kind(ra - la) == kind]
+        compatible = [(r, rb, rw) for r, ra, rb, rw in right if _kind(ra - la, pf) == kind]
         mass += lw * sum(rw for _, _, rw in compatible)
         if lb:
             boundary_mass += lw * sum(rw for _, rb, rw in compatible if rb)
@@ -86,13 +103,15 @@ def _joint(left, right, kind):
             joint = lw * rw
             if joint > best:
                 best, pair = joint, [l, r]
-            weighted = joint * (6 if lb and rb else 1)
+            weighted = joint * (mult if lb and rb else 1)
             if weighted > weighted_best:
                 weighted_best, weighted_pair = weighted, [l, r]
-    return mass, mass + 5 * boundary_mass, pair, weighted_pair
+    return mass, mass + (mult - 1) * boundary_mass, pair, weighted_pair
 
 
-def _fits(refs, seq, qual, a, b, event):
+def _fits(refs, seq, qual, a, b, event, params=None):
+    cfg = resolve_params(params)
+    cp, pf = cfg.cut_model, cfg.path_fusion
     lp, ls = cut._anchor(refs, seq, a)
     rp, rs = cut._anchor(refs, seq, b)
     if (a["donor"], b["donor"]) != (event["left"], event["right"]):
@@ -100,7 +119,7 @@ def _fits(refs, seq, qual, a, b, event):
     _, _, l, r = _native(refs, event)
     kind = event["kind"]
     start, end = a["end"], b["start"]
-    if not 0 <= end - start <= 155 or _kind(cut._axis(rs, r) - cut._axis(ls, l)) != kind:
+    if not 0 <= end - start <= cp.max_unanchored_len or _kind(cut._axis(rs, r) - cut._axis(ls, l), pf) != kind:
         return {}
     points = []
     for lo, hi in event["ranges"]:
@@ -116,9 +135,9 @@ def _fits(refs, seq, qual, a, b, event):
     if (origin < a["x"] or limit > b["y"] or seq[lo:start] != lp[origin:a["y"]]
             or seq[end:hi] != rp[b["x"]:limit]):
         return {}
-    window, q, span = seq[lo:hi], qual[lo:hi], hi - lo + 7
-    left = list(_arm(window, q, lp[origin:origin + span]))
-    right = list(_arm(window[::-1], q[::-1], rp[max(0, limit - span):limit][::-1]))
+    window, q, span = seq[lo:hi], qual[lo:hi], hi - lo + cp.drift
+    left = list(_arm(window, q, lp[origin:origin + span], cp))
+    right = list(_arm(window[::-1], q[::-1], rp[max(0, limit - span):limit][::-1], cp))
     lb, rb = ({x for x, _ in slots[1:]} for slots in (ls, rs))
     fits = {}
     for p in points:
@@ -126,7 +145,7 @@ def _fits(refs, seq, qual, a, b, event):
         sr, wr = right[hi - p]
         lhs = [(v, cut._axis(ls, v), v in lb, w) for j, w in wl.items() for v in (origin + j,)]
         rhs = [(v, cut._axis(rs, v), v in rb, w) for j, w in wr.items() for v in (limit - j,)]
-        mass, weighted, pair, wp = _joint(lhs, rhs, kind)
+        mass, weighted, pair, wp = _joint(lhs, rhs, kind, cp, pf)
         if mass:
             fits[p] = sl + sr + math.log(mass), sl + sr + math.log(weighted), pair, wp
     return fits
@@ -137,14 +156,15 @@ def _support(fits, point, column):
     return math.exp(fits[point][column] - peak) / sum(math.exp(row[column] - peak) for row in fits.values())
 
 
-def choose(fits, original):
+def choose(fits, original, cut_params=None):
     if original not in fits:
         return None
+    cp = cut_params if cut_params is not None else resolve_params(None).cut_model
     best = max(fits, key=lambda p: fits[p][0])
-    quality = best if fits[best][0] - fits[original][0] > math.log(1.10) else original
-    eligible = [p for p in fits if fits[p][0] >= fits[best][0] + math.log(.35)]
+    quality = best if fits[best][0] - fits[original][0] > math.log(cp.quality_move_ratio) else original
+    eligible = [p for p in fits if fits[p][0] >= fits[best][0] + math.log(cp.prior_eligible_ratio)]
     winner = max(eligible, key=lambda p: fits[p][1])
-    refined = winner if fits[winner][1] - fits[quality][1] >= math.log(1.10) else quality
+    refined = winner if fits[winner][1] - fits[quality][1] >= math.log(cp.quality_move_ratio) else quality
     return quality, refined, _support(fits, refined, 1)
 
 
@@ -173,16 +193,16 @@ def fit(counts):
     return validate(model)
 
 
-def _lookup(model, table, keys):
+def _lookup(model, table, keys, min_count=MIN_COUNT):
     for key in keys:
         cell = (model or {}).get(table, {}).get(key)
-        if cell and cell[0] >= MIN_COUNT:
+        if cell and cell[0] >= min_count:
             return cell[1], cell[0], key
     return None, 0, None
 
 
-def confidence(model, table, keys):
-    return _lookup(model, table, keys)[:2]
+def confidence(model, table, keys, min_count=MIN_COUNT):
+    return _lookup(model, table, keys, min_count=min_count)[:2]
 
 
 def point_keys(group):
@@ -190,7 +210,8 @@ def point_keys(group):
     return group, f"{source}|{support}", source
 
 
-def _annotate(event, refs, n, strand, source, group, support, model, table, prior_used=False):
+def _annotate(event, refs, n, strand, source, group, support, model, table, prior_used=False, params=None):
+    min_count = resolve_params(params).calibration.walk_points_min_count
     p = event.get("point")
     info, lo, hi = ("unknown", None, None) if p is None else shifts(refs, event)
     junction = None
@@ -208,13 +229,14 @@ def _annotate(event, refs, n, strand, source, group, support, model, table, prio
         pg = f"{group}|{bucket}|{info}"
         if source == "baseline" or support is not None:
             keys = point_keys(pg)
-    prob, count, key = _lookup(model, table, keys)
+    prob, count, key = _lookup(model, table, keys, min_count=min_count)
     event.update(raw_point=raw, raw_support=support, prior_used=prior_used, native_junction=junction,
                  identifiability=info, shift_min=lo, shift_max=hi, point_group=pg,
                  point_confidence=prob, point_n=count, point_calibration_key=key)
 
 
-def process(pred, read, refs, model=None):
+def process(pred, read, refs, model=None, params=None):
+    cfg = resolve_params(params)
     row = pred["complete"]
     identifier = pred["id"]
     source = row["selection"]["source"]
@@ -238,12 +260,13 @@ def process(pred, read, refs, model=None):
         seq, qual = seq.translate(old._RC)[::-1], qual[::-1]
     quality, refined = deepcopy(base), deepcopy(base)
     events = sel["events"]
-    band = "high" if n and sum(old._ERROR[q] for q in qual) <= .03 * n else "low"
+    band = "high" if n and sum(old._ERROR[q] for q in qual) <= cfg.path_fusion.fusion_low_q_error * n else "low"
     integrity = (pred.get("audit") or {}).get("integrity")
     clean = integrity in ("consistent", "protected_state") and all(e.get("status") == "ok" for e in events)
     risk = "inherited" if source == "baseline" else "clean" if clean else "flagged"
     group = f"{source}|{risk}|{band}"
-    pc, pn, path_key = _lookup(model, "path", [group] if sel["donors"] else [])
+    pc, pn, path_key = _lookup(model, "path", [group] if sel["donors"] else [],
+                               min_count=cfg.calibration.walk_points_min_count)
     blocks = row.get("blocks") or []
     aligned = (source == "walk_candidate" and len(blocks) == len(events) + 1
                and [b.get("donor") for b in blocks] == sel["donors"] and row.get("events") == events)
@@ -256,18 +279,18 @@ def process(pred, read, refs, model=None):
         changed = False
         if p is not None and aligned and event.get("status") == "ok":
             try:
-                fits = _fits(refs, seq, qual, blocks[i], blocks[i + 1], event)
+                fits = _fits(refs, seq, qual, blocks[i], blocks[i + 1], event, cfg)
             except (KeyError, ValueError, IndexError, TypeError, AttributeError):
                 fits = {}
-            choice = choose(fits, p)
+            choice = choose(fits, p, cfg.cut_model)
             if choice:
                 qp, rp, rsupport = choice
                 qsupport = _support(fits, qp, 0)
                 qevent.update(point=qp, native=fits[qp][2])
                 event.update(point=rp, native=fits[rp][3])
                 changed = qp != rp or qevent["native"] != event["native"]
-        _annotate(qevent, refs, n, strand, source, group, qsupport, model, "point")
-        _annotate(event, refs, n, strand, source, group, rsupport, model, "prior_point", changed)
+        _annotate(qevent, refs, n, strand, source, group, qsupport, model, "point", params=cfg)
+        _annotate(event, refs, n, strand, source, group, rsupport, model, "prior_point", changed, params=cfg)
     return dict(id=identifier, reason=pred.get("reason"), length=n, base_strand=pred["base_strand"],
                 baseline=base, quality=quality, refined=refined, path_group=group,
                 path_confidence=pc, path_n=pn, path_calibration_key=path_key,

@@ -27,3 +27,5 @@ _netrc
 
 /exact_order
 /exact_order.exe
+src/recomb_eval/_native/*.so
+src/recomb_eval/_native/*.dll

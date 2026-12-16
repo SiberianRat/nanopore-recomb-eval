@@ -13,12 +13,16 @@ from . import bp_walk as walk
 from . import bp_walk_anchors as anchors
 from . import bp_walk_candidates as candidates
 from . import bp_walk_points as pts
+from .params import resolve_params
 
 old = pts.old
 VERSION = "walk-review-rank-1"
 NF = 8
 MOVE_RATIO = 4.0  # A unique winner must strictly exceed this multiple of the original mass.
 RANK = None
+_REV_PARAMS = None
+_REV_CUT_MODEL = "legacy"
+_REV_ERROR_PROFILE = None
 REASONS = {"globally_poor_core", "uncertain_panel_end", "ordered_panel_structure",
            "repeated_panel_structure", "local_quality_dropout"}
 
@@ -32,13 +36,14 @@ def validate(rank):
     return rank
 
 
-def features(refs, seq, qual, a, b, ev):
-    fits, internal = anchors._fits(refs, seq, qual, a, b, ev)
+def features(refs, seq, qual, a, b, ev, params=None):
+    cfg = resolve_params(params)
+    fits, internal = anchors._fits(refs, seq, qual, a, b, ev, params=cfg)
     if ev["point"] not in internal or ev["point"] not in fits:
         return {}
     mean = sum(old._ERROR[q] for q in qual) / len(qual)
     q = min(range(33, 127), key=lambda v: abs(old._ERROR[v] - mean))
-    flat, _ = anchors._fits(refs, seq, bytes([q]) * len(seq), a, b, ev)
+    flat, _ = anchors._fits(refs, seq, bytes([q]) * len(seq), a, b, ev, params=cfg)
     points = sorted(internal.intersection(fits, flat))
     if ev["point"] not in points:
         return {}
@@ -58,7 +63,7 @@ def features(refs, seq, qual, a, b, ev):
     return result
 
 
-def choices(pred, read, refs, row):
+def choices(pred, read, refs, row, params=None):
     seq, qual = read.sequence.upper(), read.quality
     if row["strand"] == "-":
         seq, qual = seq.translate(old._RC)[::-1], qual[::-1]
@@ -68,7 +73,7 @@ def choices(pred, read, refs, row):
         if (row["selection"]["source"] == "walk_candidate" and e.get("status") == "ok"
                 and e.get("raw_support") and type(e.get("point")) is int):
             try:
-                yield features(refs, seq, qual, blocks[i], blocks[i + 1], e)
+                yield features(refs, seq, qual, blocks[i], blocks[i + 1], e, params=params)
             except (KeyError, ValueError, TypeError, IndexError, AttributeError):
                 yield {}
         else:
@@ -83,7 +88,9 @@ def posterior(options, weights):
     return {p: m / total for p, m in mass.items()}
 
 
-def _rank(options, weights, event, bounds, refs, result):
+def _rank(options, weights, event, bounds, refs, result, params=None):
+    cfg = resolve_params(params)
+    move_ratio = cfg.cut_model.rank_move_ratio
     original = event.get("point")
     audit = dict(old=original, proposal=None, candidates=[], reason="ineligible")
     if original not in options:
@@ -95,14 +102,14 @@ def _rank(options, weights, event, bounds, refs, result):
         reason = "tie"
     elif p == original:
         reason = "original_best"
-    elif prob[p] <= MOVE_RATIO * prob[original]:
+    elif prob[p] <= move_ratio * prob[original]:
         reason = "within_margin"
     elif not bounds[0] < p < bounds[1]:
         reason = "neighbor_veto"
     else:
         moved = dict(event, point=p, native=list(options[p][1]))
         pts._annotate(moved, refs, result["length"], result["quality"]["strand"], "walk_candidate",
-                      result["path_group"], None, None, "point")
+                      result["path_group"], None, None, "point", params=cfg)
         if event.get("native_junction") is not False or moved["native_junction"] is not False:
             reason = "junction_veto"
         else:
@@ -111,13 +118,13 @@ def _rank(options, weights, event, bounds, refs, result):
     return dict(audit, reason=reason)
 
 
-def _markers(seq, qual):
+def _markers(seq, qual, min_q=37, k=9):
     unique = old._walk.panel.unique
-    for i in range(len(seq) - 8):
-        hit = unique.get(seq[i:i + 9])
+    for i in range(len(seq) - k + 1):
+        hit = unique.get(seq[i:i + k])
         if hit is not None:
-            q = min(qual[i:i + 9])
-            if q >= 37:
+            q = min(qual[i:i + k])
+            if q >= min_q:
                 yield i, hit[0], hit[1], q
 
 
@@ -222,7 +229,9 @@ def corroborates(a, b):
                     and abs(u["point"] - v["point"]) <= 10 for u, v in zip(left["events"], right["events"])))
 
 
-def _recover(pred, read, refs, result):
+def _recover(pred, read, refs, result, params=None):
+    cfg = resolve_params(params)
+    ap = cfg.anchors
     stage = result["recovered"]
     sel = stage["selection"]
     if sel.get("base_state") != "U" or sel["donors"] or sel["events"] or sel.get("strand_conflict"):
@@ -238,7 +247,7 @@ def _recover(pred, read, refs, result):
         return "strand_conflict"
     base = dict(state="U", strand=None, events=[])
     seed = old._work((base, read, None))
-    hits = list(_markers(*ori[:2]))
+    hits = list(_markers(*ori[:2], min_q=33 + ap.review_alt_min_q, k=ap.k))
     strength = _evidence(seed, refs, hits, result["length"])
     if strength is None or seed["strand"] != ori[4]:
         return "unsupported_original_walk"
@@ -250,53 +259,79 @@ def _recover(pred, read, refs, result):
         return "path_disagreement"
     use_alt = alternate > strength
     patched = dict(pred, complete=alt if use_alt else seed, audit={})
-    result["recovered"] = pts.process(patched, read, refs, model=None)["quality"]
+    result["recovered"] = pts.process(patched, read, refs, model=None, params=cfg)["quality"]
     result["recovered"].update(path_confidence=None, review_only=True)
     result["recovered"]["selection"].update(confidence=None, official_change=False)
     return "accepted_alternative" if use_alt else "accepted_original_walk"
 
 
-def process(pred, read, refs, rank, model=None):
+def process(pred, read, refs, rank, model=None, params=None):
+    cfg = resolve_params(params)
     weights = validate(rank)["weights"]
-    result = pts.process(pred, read, refs, model)
+    result = pts.process(pred, read, refs, model, params=cfg)
     quality = result["quality"]
     ranked = result["ranked"] = deepcopy(quality)
     events = quality["selection"]["events"]
     current = ranked["selection"]["events"]
     audit = result["rank_audit"] = []
-    for i, opts in enumerate(choices(pred, read, refs, quality)):
+    for i, opts in enumerate(choices(pred, read, refs, quality, params=cfg)):
         bounds = anchors._bounds(events, current, i, result["length"])
-        audit.append(_rank(opts, weights, current[i], bounds, refs, result))
+        audit.append(_rank(opts, weights, current[i], bounds, refs, result, params=cfg))
     result["rank_probability_scope"] = "approximate_given_correct_path_and_truth_in_candidate_set"
     result["recovered"] = deepcopy(ranked)
-    result["recovery_reason"] = _recover(pred, read, refs, result)
+    result["recovery_reason"] = _recover(pred, read, refs, result, params=cfg)
     return result
 
 
-def _init(constructs, rank, model):
-    global RANK
+def _init(constructs, rank, model, params=None, cut_model="legacy", error_profile=None):
+    global RANK, _REV_PARAMS, _REV_CUT_MODEL, _REV_ERROR_PROFILE
     pts._init(constructs, model)
     RANK = rank
+    _REV_PARAMS = params
+    _REV_CUT_MODEL = cut_model
+    _REV_ERROR_PROFILE = error_profile
 
 
 def _work(record):
     if isinstance(old._walk, Exception):
         raise old._walk
-    return process(*record, old._walk.refs, RANK, pts.MODEL)
+    pred, read = record
+    res = process(pred, read, old._walk.refs, RANK, pts.MODEL, params=_REV_PARAMS)
+    if _REV_CUT_MODEL == "hmm" and _REV_ERROR_PROFILE is not None:
+        from . import bp_fusion_v2 as fv2
+        cfg = resolve_params(_REV_PARAMS)
+        sel = res["recovered"]["selection"]
+        if sel["source"] == "walk_candidate" and sel["events"]:
+            pseudo_out = dict(
+                id=res["id"], length=res["length"], fused_state="D",
+                integrated=res["recovered"],
+            )
+            blocks = pred["complete"].get("blocks")
+            fv2.relocalize_events_v2(pseudo_out, read, old._walk.refs, _REV_ERROR_PROFILE, walk_blocks=blocks, params=cfg)
+    return res
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("manifest", "fastq", "pred", "rank", "out", "model"):
         parser.add_argument("--" + key, type=Path, required=key != "model")
+    parser.add_argument("--params", type=Path, default=None, help="optional PipelineParams JSON")
+    parser.add_argument("--error-profile", type=Path, default=None, help="optional ErrorProfileV2/V3 JSON")
+    parser.add_argument("--cut-model", choices=("legacy", "hmm"), default="legacy")
     parser.add_argument("--workers", type=int, default=1)
     args = parser.parse_args(argv)
     if args.workers < 1:
         parser.error("--workers must be positive")
+    if args.cut_model == "hmm" and args.error_profile is None:
+        parser.error("--cut-model hmm requires --error-profile")
+    from .error_profile import load_error_profile
+    from .params import load_json
+    cfg = load_json(args.params) if args.params else None
+    prof = load_error_profile(args.error_profile) if args.error_profile else None
     rank = validate(json.loads(args.rank.read_text(encoding="utf-8")))
     model = pts.validate(json.loads(args.model.read_text(encoding="utf-8"))) if args.model else None
     design = old.load_design_manifest(args.manifest, num_fragments=15, split_points=None)
-    initargs = design.constructs, rank, model
+    initargs = design.constructs, rank, model, cfg, args.cut_model, prof
     with old.cli._out(args.out) as write, ExitStack() as stack:
         stream = stack.enter_context(old.cli._open(args.pred, "rt"))
         inputs = pts.records(old.cli._rows(stream), old.iter_fastq(args.fastq))

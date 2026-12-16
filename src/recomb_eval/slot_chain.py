@@ -6,6 +6,7 @@ from itertools import groupby
 from math import ceil
 
 from .io_preprocess import revcomp
+from .params import resolve_params
 
 
 _CAP = 10
@@ -57,8 +58,8 @@ class _Vote:
     allele: bytes
     distances: dict
 
-    def regret(self, parent):
-        return 0 if parent == self.parent else min(_CAP, self.distances[parent] - self.d)
+    def regret(self, parent, cap=_CAP):
+        return 0 if parent == self.parent else min(cap, self.distances[parent] - self.d)
 
     def public(self):
         return {k: getattr(self, k) for k in ("slot", "parent", "lo", "hi", "d", "second")}
@@ -137,15 +138,19 @@ def _confirm_coverage(chain, edges, parent, oriented, lo, hi, result, align):
     return False
 
 
-def _strong(d, second, span, size):
+def _strong(d, second, span, size, pf=None):
+    pf = pf if pf is not None else resolve_params(None).path_fusion
+    ed_frac = size // 4 if pf.slot_max_ed_frac == 0.25 else int(size * pf.slot_max_ed_frac)
+    min_span = (3 * size + 3) // 4 if pf.slot_min_span_frac == 0.75 else ceil(pf.slot_min_span_frac * size)
     return (
-        0 <= d <= min(12, max(2, size // 4))
-        and second - d >= 2
-        and span >= max(1, (3 * size + 3) // 4)
+        0 <= d <= min(pf.slot_max_ed, max(2, ed_frac))
+        and second - d >= pf.slot_min_margin
+        and span >= max(1, min_span)
     )
 
 
-def _locate(slot, alleles, core, offset, align, repeated):
+def _locate(slot, alleles, core, offset, align, repeated, pf=None):
+    pf = pf if pf is not None else resolve_params(None).path_fusion
     if len(alleles) < 2 or not all(alleles.values()):
         return None
     matches = {a: align(a, core, mode="HW", task="locations")
@@ -154,7 +159,7 @@ def _locate(slot, alleles, core, offset, align, repeated):
     parent, runner = sorted(distances, key=distances.get)[:2]
     allele = alleles[parent]
     d, second = distances[parent], distances[runner]
-    if second - d < 2 or d > 12:
+    if second - d < pf.slot_min_margin or d > pf.slot_max_ed:
         return None
     locations = matches[allele]["locations"]
     if not locations:
@@ -164,20 +169,20 @@ def _locate(slot, alleles, core, offset, align, repeated):
     if any(abs(start - lo) > slack or abs(end - last) > slack
            for start, end in locations):
         spans = [(s, e) for s, e in locations
-                 if s >= 0 and _strong(d, second, e + 1 - s, len(allele))]
+                 if s >= 0 and _strong(d, second, e + 1 - s, len(allele), pf)]
         if spans and min(e for s, e in spans) < max(s for s, e in spans):
             repeated.append(slot)
         return None
     span = last + 1 - lo
-    if lo < 0 or not _strong(d, second, span, len(allele)):
+    if lo < 0 or not _strong(d, second, span, len(allele), pf):
         return None
     return _Vote(slot, parent, offset + lo, offset + last + 1, d, second,
                  allele, distances)
 
 
-def _ordered(a, b):
+def _ordered(a, b, edge=_EDGE):
     overlap = a.hi - b.lo
-    limit = min(_EDGE, (a.hi - a.lo) // 3, (b.hi - b.lo) // 3)
+    limit = min(edge, (a.hi - a.lo) // 3, (b.hi - b.lo) // 3)
     return a.lo < b.lo and a.hi < b.hi and overlap <= limit
 
 
@@ -185,14 +190,14 @@ def _overlaps(a, b):
     return a.lo < b.hi and b.lo < a.hi
 
 
-def _placement(v, votes, kept):
+def _placement(v, votes, kept, edge=_EDGE):
     large = False
     overhang = False
     for other in votes:
         if other is v:
             continue
         a, b = (other, v) if other.slot < v.slot else (v, other)
-        if _ordered(a, b):
+        if _ordered(a, b, edge):
             continue
         if not _overlaps(a, b):
             return "conflict"
@@ -200,24 +205,27 @@ def _placement(v, votes, kept):
         if min(starts, ends) <= 0:
             weak = v.d > 0 or v.second - v.d < 5
             if (overhang or other.slot not in kept or b.slot != a.slot + 1
-                    or min(starts, ends) < -min(_EDGE, max(2, v.d))
-                    or starts + ends <= _EDGE or not weak):
+                    or min(starts, ends) < -min(edge, max(2, v.d))
+                    or starts + ends <= edge or not weak):
                 return "conflict"
             overhang = True
         large = True
     return "boundary" if large else "minor"
 
 
-def _chain(votes, oriented, align):
+def _chain(votes, oriented, align, pf=None):
     """Best chain ending at each slot. Left trimming preserves its right endpoint."""
+    pf = pf if pf is not None else resolve_params(None).path_fusion
+    cap = pf.slot_cap
+    edge = pf.slot_edge_overlap
     paths = []
     for vote in votes:
-        weight = min(_CAP, vote.second - vote.d)
+        weight = min(cap, vote.second - vote.d)
         best = (weight, [vote])
         trims = {0: vote}
         for score, path in paths:
             overlap = max(0, path[-1].hi - vote.lo)
-            if not _ordered(path[-1], vote):
+            if not _ordered(path[-1], vote, edge):
                 continue
             if overlap not in trims:
                 start = vote.lo + overlap
@@ -225,27 +233,27 @@ def _chain(votes, oriented, align):
                           mode="NW", task="distance")["editDistance"]
                 trims[overlap] = replace(vote, lo=start, d=d)
             item = trims[overlap]
-            if not _strong(item.d, item.second, item.hi - item.lo, len(item.allele)):
+            if not _strong(item.d, item.second, item.hi - item.lo, len(item.allele), pf):
                 continue
-            candidate = score + min(_CAP, item.second - item.d)
+            candidate = score + min(cap, item.second - item.d)
             if (candidate, len(path) + 1) > (best[0], len(best[1])):
                 best = (candidate, path + [item])
         paths.append(best)
     return max(paths, key=lambda x: (x[0], len(x[1])), default=(0, []))[1]
 
 
-def _path_costs(votes, ids):
+def _path_costs(votes, ids, switch=_SWITCH, cap=_CAP):
     previous = dict.fromkeys(ids, 0)
     rows = []
     for v in votes:
-        change = min(previous.values()) + _SWITCH
-        previous = {p: min(previous[p], change) + v.regret(p)
+        change = min(previous.values()) + switch
+        previous = {p: min(previous[p], change) + v.regret(p, cap)
                     for p in ids}
         rows.append(previous)
     return rows
 
 
-def _singleton_ok(v, rivals, dropped, oriented, align):
+def _singleton_ok(v, rivals, dropped, oriented, align, pf=None):
     lo, hi = v.lo, v.hi
     for other in dropped:
         if other.parent == v.parent or not _overlaps(v, other):
@@ -259,14 +267,17 @@ def _singleton_ok(v, rivals, dropped, oriented, align):
     d = v.d
     if (lo, hi) != (v.lo, v.hi):
         d = align(v.allele, oriented[lo:hi], mode="NW")["editDistance"]
-    return (_strong(d, v.second, hi - lo, len(v.allele))
+    return (_strong(d, v.second, hi - lo, len(v.allele), pf)
             and v.second - d >= 5 and all(v.distances[p] - d >= 6 for p in rivals))
 
 
-def _assess_model(chain, constructs, oriented, lo, hi, result, align, dropped, edges):
+def _assess_model(chain, constructs, oriented, lo, hi, result, align, dropped, edges, pf=None):
+    pf = pf if pf is not None else resolve_params(None).path_fusion
+    cap = pf.slot_cap
+    switch = pf.slot_switch_penalty
     ids = tuple(constructs)
     counts = Counter(v.parent for v in chain)
-    costs = {p: sum(v.regret(p) for v in chain) for p in ids}
+    costs = {p: sum(v.regret(p, cap) for v in chain) for p in ids}
     best = min(ids, key=costs.get)
     result.update(best_single=best, best_single_cost=costs[best], gain=0)
     if len(counts) == 1:
@@ -282,7 +293,7 @@ def _assess_model(chain, constructs, oriented, lo, hi, result, align, dropped, e
     for v in chain:
         if counts[v.parent] == 1:
             rivals = (set(counts) | {best}) - {v.parent}
-            if not _singleton_ok(v, rivals, dropped, oriented, align):
+            if not _singleton_ok(v, rivals, dropped, oriented, align, pf):
                 weak.add(v.parent)
     replicated = sum(n >= 2 for n in counts.values())
     if weak and replicated < 2:
@@ -290,21 +301,21 @@ def _assess_model(chain, constructs, oriented, lo, hi, result, align, dropped, e
         return
     retained = [v for v in chain if v.parent not in weak]
     if weak:
-        costs = {p: sum(v.regret(p) for v in retained) for p in ids}
+        costs = {p: sum(v.regret(p, cap) for v in retained) for p in ids}
         best = min(ids, key=costs.get)
-    forward = _path_costs(retained, ids)
+    forward = _path_costs(retained, ids, switch=switch, cap=cap)
     optimum = min(forward[-1].values())
     gain = costs[best] - optimum
     result.update(best_single=best, best_single_cost=costs[best], gain=gain)
     if gain < 2:
         result["reason"] = "weak_switch_gain"
         return
-    backward = _path_costs(reversed(retained), ids)
+    backward = _path_costs(reversed(retained), ids, switch=switch, cap=cap)
     stable = []
     unstable = {v.slot for v in chain if v.parent in weak}
     for v, prefix, suffix in zip(retained, forward, reversed(backward)):
         possible = [p for p in ids
-                    if prefix[p] + suffix[p] - v.regret(p) == optimum]
+                    if prefix[p] + suffix[p] - v.regret(p, cap) == optimum]
         if possible == [v.parent]:
             stable.append(v.parent)
         else:
@@ -320,10 +331,12 @@ def _assess_model(chain, constructs, oriented, lo, hi, result, align, dropped, e
 
 
 class SlotChain:
-    def __init__(self, refs):
+    def __init__(self, refs, params=None):
         self._constructs = refs.constructs
+        self.params = resolve_params(params)
 
     def assess(self, read, strand, lo, hi):
+        pf = self.params.path_fusion
         result = {
             "state": "unknown", "parents": [], "votes": [], "reason": "invalid_extent",
             "best_single": None, "best_single_cost": None, "gain": None,
@@ -348,19 +361,19 @@ class SlotChain:
         repeated = []
         for slot, column in enumerate(zip(*(c.fragments for c in self._constructs)), 1):
             alleles = dict(zip(ids, column))
-            v = _locate(slot, alleles, core, lo, edlib.align, repeated)
+            v = _locate(slot, alleles, core, lo, edlib.align, repeated, pf)
             if v is None:
                 omitted.append(slot)
             else:
                 votes.append(v)
-        chain = _chain(votes, oriented, edlib.align)
+        chain = _chain(votes, oriented, edlib.align, pf)
         kept = {v.slot for v in chain}
         dropped = [v for v in votes if v.slot not in kept]
         conflicts = []
         minor = []
         boundary = []
         for v in dropped:
-            placement = _placement(v, votes, kept)
+            placement = _placement(v, votes, kept, pf.slot_edge_overlap)
             if placement == "minor":
                 minor.append(v.slot)
             elif placement == "boundary":
@@ -381,5 +394,5 @@ class SlotChain:
             edges = {v.slot for v in votes if v.slot in kept
                      and any(w.slot != v.slot and _overlaps(v, w) for w in votes)}
             _assess_model(chain, constructs, oriented, lo, hi, result,
-                          edlib.align, dropped, edges)
+                          edlib.align, dropped, edges, pf)
         return result

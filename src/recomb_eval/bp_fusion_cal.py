@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .bp_calibrate import match
 from .bp_walk_cli import cli
+from .params import resolve_params
 from .reference import load_design_manifest
 
 
@@ -58,7 +59,8 @@ def coordinate(value, length):
     return value
 
 
-def features(row):
+def features(row, cal_params=None):
+    cal = cal_params if cal_params is not None else resolve_params(None).calibration
     stage = row["integrated"]
     sel = stage["selection"]
     donors, events = sel["donors"], sel["events"]
@@ -66,12 +68,13 @@ def features(row):
     low, professor = row["low_quality"], row["professor"]
     require(stage.get("id", row["id"]) == row["id"] and stage.get("strand") in (None, "+", "-")
             and state in ("D", "N", "U") and isinstance(status, str) and status
-            and route in ("official", "none", "tile_only", "tile_walk", "joint_ordered", "structural_walk")
+            and route in ("official", "none", "tile_only", "tile_walk", "joint_ordered",
+                          "structural_walk", "joint_ordered_fuzzy", "joint_gapped", "single_parent_glrt")
             and type(low) is bool and type(professor) is bool, "invalid fusion evidence")
     require(isinstance(donors, list) and all(isinstance(d, str) and d for d in donors)
             and isinstance(events, list) and sel["source"] in ("baseline", "walk_candidate"),
             "invalid integrated selection")
-    source = ("joint_ordered" if route == "joint_ordered" else
+    source = ("joint_ordered" if route in ("joint_ordered", "joint_ordered_fuzzy", "joint_gapped") else
               "baseline" if sel["source"] == "baseline" else "structural_walk")
     agreement = flag(row.get("teacher_agreement"))
     counts = row["reliable_slots"]
@@ -92,14 +95,14 @@ def features(row):
         if teacher_pair and supported is not None:
             named_support.append(supported)
         margin = ctx.get("split_margin", row.get("split_margin"))
-        margin = None if margin is None else bucket(margin, (1, 4))
+        margin = None if margin is None else bucket(margin, cal.split_margin_edges)
         confidence, raw = e.get("point_confidence"), e.get("raw_support")
         support = None
         if confidence is not None:
-            support = ["confidence", bucket(confidence, (.5, .9))]
+            support = ["confidence", bucket(confidence, cal.confidence_edges)]
             require(0 <= confidence <= 1, "point confidence outside [0,1]")
         elif raw is not None:
-            support = ["raw", bucket(raw, (.5, .9, 2, 5))]
+            support = ["raw", bucket(raw, cal.raw_support_edges)]
         ident = e.get("identifiability")
         require(ident is None or isinstance(ident, str), "invalid identifiability")
         point = e.get("point")
@@ -111,7 +114,7 @@ def features(row):
     if professor and agreement and donors and counts:
         pair_support = all(counts.get(d, 0) > 0 for d in (donors[0], donors[-1]))
     cross = keys("cross", state=state, route=route, low=low, status=status, professor=professor,
-                 gain=bucket(row["advantage"], (4, 20)), pair=pair_support)
+                 gain=bucket(row["advantage"], cal.advantage_edges), pair=pair_support)
     unresolved = flag(sel.get("unresolved"))
     if unresolved is None:
         unresolved = state == "U" or any(e.get("point") is None for e in events)
@@ -190,28 +193,31 @@ def validate(model):
     return model
 
 
-def _annotate(row, model, seen):
+def _annotate(row, model, seen, cal_params=None):
+    cal = cal_params if cal_params is not None else resolve_params(None).calibration
     fingerprint = digest(row)
     ids = model["training_sha256"]
     i = bisect_left(ids, fingerprint)
     require(i == len(ids) or ids[i] != fingerprint, "development read reused at application")
     require(fingerprint not in seen, "duplicate application read")
     seen.add(fingerprint)
-    cross, path, points = features(row)
+    cross, path, points = features(row, cal)
 
     def cell(task, candidates):
         for key in candidates:
             correct, n = model["groups"][task].get(key, (0, 0))
-            if n >= 20:
-                return dict(probability=(correct + .5) / (n + 1), n=n, key=key)
+            if n >= cal.fusion_cal_min_count:
+                alpha = cal.jeffreys_alpha
+                return dict(probability=(correct + alpha) / (n + 2 * alpha), n=n, key=key)
         return dict(probability=None, n=0, key=None)
 
     return dict(row, fusion_confidence=dict(cross=cell("cross", cross), path=cell("path", path),
                                             points=[cell("points", p) for p in points]))
 
 
-def annotate(row, model):
-    return _annotate(row, validate(model), set())
+def annotate(row, model, params=None):
+    cal = resolve_params(params).calibration
+    return _annotate(row, validate(model), set(), cal)
 
 
 def main(argv=None):
@@ -221,24 +227,42 @@ def main(argv=None):
         sub = commands.add_parser(command)
         for name in names:
             sub.add_argument("--" + name, type=Path, required=True)
+        sub.add_argument("--params", type=Path, default=None, help="optional PipelineParams JSON")
+        sub.add_argument("--cal-v2", action="store_true", help="use equivalence-aware IRLS cal_v2 model")
     args = parser.parse_args(argv)
-    inputs = [p for k, p in vars(args).items() if k not in ("command", "out")]
+    inputs = [p for k, p in vars(args).items() if k not in ("command", "out") and isinstance(p, Path)]
     if args.out.exists() and any(args.out.samefile(p) for p in inputs):
         parser.error("output aliases an input")
+    from .params import load_json
+    cfg = load_json(args.params) if args.params else None
+    cal_params = cfg.calibration if cfg is not None else None
     with ExitStack() as stack:
         def rows(path):
             return cli._rows(stack.enter_context(cli._open(path, "rt")))
 
         if args.command == "fit":
             design = load_design_manifest(args.manifest, num_fragments=15, split_points=None)
-            model = fit(rows(args.pred), rows(args.truth), {c.construct_id: c.split_coords for c in design.constructs})
-            with args.out.open("x", encoding="utf-8") as out:
-                json.dump(validate(model), out, sort_keys=True)
+            coords = {c.construct_id: c.split_coords for c in design.constructs}
+            if args.cal_v2:
+                from . import bp_cal_v2 as cal2
+                model = cal2.fit_cal_v2(rows(args.pred), rows(args.truth), coords, temperature_scale=True)
+                cal2.save_cal_v2(model, args.out)
+            else:
+                model = fit(rows(args.pred), rows(args.truth), coords)
+                with args.out.open("x", encoding="utf-8") as out:
+                    json.dump(validate(model), out, sort_keys=True)
         else:
-            model = validate(json.loads(args.model.read_text(encoding="utf-8")))
-            write, seen = stack.enter_context(cli._out(args.out)), set()
-            for row in rows(args.pred):
-                write(_annotate(row, model, seen))
+            if args.cal_v2:
+                from . import bp_cal_v2 as cal2
+                model = cal2.load_cal_v2(args.model)
+                write, seen = stack.enter_context(cli._out(args.out)), set()
+                for row in rows(args.pred):
+                    write(cal2._annotate_row_v2(row, model, seen))
+            else:
+                model = validate(json.loads(args.model.read_text(encoding="utf-8")))
+                write, seen = stack.enter_context(cli._out(args.out)), set()
+                for row in rows(args.pred):
+                    write(_annotate(row, model, seen, cal_params=cal_params))
 
 
 if __name__ == "__main__":

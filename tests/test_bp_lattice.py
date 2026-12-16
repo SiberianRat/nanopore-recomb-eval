@@ -1,15 +1,14 @@
-import os
 import unittest
 from types import SimpleNamespace
 
-from recomb_eval.bp_lattice import solve
+from recomb_eval.bp_lattice import has_lattice_accel, solve
 
 
 def ref(seq, coords=None):
     return SimpleNamespace(full_seq=seq, split_coords=((0, len(seq)),) if coords is None else coords)
 
 
-@unittest.skipUnless("BP_LATTICE_LIB" in os.environ, "BP_LATTICE_LIB is unset")
+@unittest.skipUnless(has_lattice_accel(), "No native lattice library available")
 class BreakpointLatticeTests(unittest.TestCase):
     def align(self, seq, refs, penalty=3.0):
         return solve(seq, b"I" * len(seq), refs, list(refs), penalty)

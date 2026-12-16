@@ -19,6 +19,7 @@ from statistics import median
 
 from . import bp_walk_points as pts
 from . import bp_walk_cut as cut
+from .params import resolve_params
 
 
 def _points(ranges, a, b):
@@ -49,17 +50,20 @@ def _coordinates(slots, positions):
     return result
 
 
-def _joint(left, right, kind):
+def _joint(left, right, kind, cut_params=None, pf=None):
+    cp = cut_params if cut_params is not None else resolve_params(None).cut_model
+    pf = pf if pf is not None else resolve_params(None).path_fusion
+    mult = cp.coherent_offset_mult
     raw = weighted = best = weighted_best = 0.
     pair = weighted_pair = None
     coherent_best = False
     for l, (la, ld), lw in left:
         for r, (ra, rd), rw in right:
-            if pts._kind(ra - la) != kind:
+            if pts._kind(ra - la, pf) != kind:
                 continue
             joint = lw * rw
             coherent = ld is not None and ld == rd
-            term = joint * (12 if coherent else 1)
+            term = joint * (mult if coherent else 1)
             raw += joint
             weighted += term
             if joint > best:
@@ -69,14 +73,16 @@ def _joint(left, right, kind):
     return raw, weighted, pair, weighted_pair, coherent_best
 
 
-def _fits(refs, seq, qual, a, b, event):
+def _fits(refs, seq, qual, a, b, event, params=None):
+    cfg = resolve_params(params)
+    cp, pf = cfg.cut_model, cfg.path_fusion
     lp, ls = cut._anchor(refs, seq, a)
     rp, rs = cut._anchor(refs, seq, b)
     _, _, l, r = pts._native(refs, event)
     start, end = a["end"], b["start"]
     if ((a["donor"], b["donor"]) != (event["left"], event["right"])
-            or not 0 <= end - start <= 155
-            or pts._kind(cut._axis(rs, r) - cut._axis(ls, l)) != event["kind"]):
+            or not 0 <= end - start <= cp.max_unanchored_len
+            or pts._kind(cut._axis(rs, r) - cut._axis(ls, l), pf) != event["kind"]):
         return {}, set()
     internal, candidates = _points(event["ranges"], a, b)
     if event["point"] not in internal:
@@ -86,9 +92,9 @@ def _fits(refs, seq, qual, a, b, event):
     if (origin < a["x"] or limit > b["y"] or seq[lo:start] != lp[origin:a["y"]]
             or seq[end:hi] != rp[b["x"]:limit]):
         return {}, internal
-    window, q, span = seq[lo:hi], qual[lo:hi], hi - lo + 7
-    left = list(pts._arm(window, q, lp[origin:origin + span]))
-    right = list(pts._arm(window[::-1], q[::-1], rp[max(0, limit - span):limit][::-1]))
+    window, q, span = seq[lo:hi], qual[lo:hi], hi - lo + cp.drift
+    left = list(pts._arm(window, q, lp[origin:origin + span], cp))
+    right = list(pts._arm(window[::-1], q[::-1], rp[max(0, limit - span):limit][::-1], cp))
     lc = _coordinates(ls, range(origin, min(len(lp), origin + span) + 1))
     rc = _coordinates(rs, range(max(0, limit - span), limit + 1))
     fits = {}
@@ -97,13 +103,13 @@ def _fits(refs, seq, qual, a, b, event):
         sr, wr = right[hi - p]
         lhs = [(origin + j, lc[origin + j], w) for j, w in wl.items()]
         rhs = [(limit - j, rc[limit - j], w) for j, w in wr.items()]
-        raw, weighted, pair, wp, coherent = _joint(lhs, rhs, event["kind"])
+        raw, weighted, pair, wp, coherent = _joint(lhs, rhs, event["kind"], cp, pf)
         if raw:
             fits[p] = sl + sr + math.log(raw), sl + sr + math.log(weighted), pair, wp, coherent
     return fits, internal
 
 
-def _apply(event, fits, internal, column, bounds, refs, result, strand, reason):
+def _apply(event, fits, internal, column, bounds, refs, result, strand, reason, params=None):
     audit = dict(reason=reason, scored_ranges=cut._runs(fits), proposal_point=None,
                  proposal_native=None, log_advantage=None, veto=False, moved=False)
     old = event.get("point")
@@ -142,7 +148,7 @@ def _apply(event, fits, internal, column, bounds, refs, result, strand, reason):
                                        [[n - hi, n - lo] for lo, hi in reversed(ranges)])
             event.update(point=p, native=list(pair))
             pts._annotate(event, refs, n, strand, "walk_candidate", result["path_group"],
-                          pts._support(fits, p, column), None, "point", event["prior_used"])
+                          pts._support(fits, p, column), None, "point", event["prior_used"], params=params)
             event["point_calibration_status"] = "uncalibrated"
             if column:
                 event["offset_prior_used"] = True
@@ -193,8 +199,9 @@ def _guard(result, i, bounds):
     return audit
 
 
-def process(pred, read, refs, model=None):
-    result = pts.process(pred, read, refs, model)
+def process(pred, read, refs, model=None, params=None):
+    cfg = resolve_params(params)
+    result = pts.process(pred, read, refs, model, params=cfg)
     quality = result["quality"]
     strand = quality["strand"]
     selection = quality["selection"]
@@ -221,14 +228,14 @@ def process(pred, read, refs, model=None):
                 and type(support) in (int, float) and 0 < support <= 1):
             reason = "no_fit_at_original"
             try:
-                fits, internal = _fits(refs, seq, qual, blocks[i], blocks[i + 1], event)
+                fits, internal = _fits(refs, seq, qual, blocks[i], blocks[i + 1], event, cfg)
             except (KeyError, ValueError, IndexError, TypeError, AttributeError):
                 reason = "invalid_candidate"
         for column, stage in enumerate(stages):
             current = result[stage]["selection"]["events"]
             bounds = _bounds(events, current, i, len(seq))
             audit[stage].append(_apply(current[i], fits, internal, column, bounds,
-                                       refs, result, strand, reason))
+                                       refs, result, strand, reason, params=cfg))
         guarded = result["guarded"]["selection"]["events"]
         audit["guarded"].append(_guard(result, i, _bounds(events, guarded, i, len(seq))))
     return result

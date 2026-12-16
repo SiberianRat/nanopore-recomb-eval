@@ -24,6 +24,8 @@ Use `python -m pip install .` for evaluation and summary tables alone. The two s
 
 ## Unified v0.5.0 pipeline (`recomb-pipeline`)
 
+![nanopore-recomb-eval v0.5.0 algorithm architecture](docs/architecture_v050.svg)
+
 Supply a design manifest and a FASTQ file to call recombination events, locate breakpoints and summarize structural deletions.
 
 ```console

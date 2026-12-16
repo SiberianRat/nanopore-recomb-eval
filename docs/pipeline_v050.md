@@ -2,6 +2,8 @@
 
 `recomb-pipeline` (`python -m recomb_eval.bp_pipeline_v3`) calls recombination, localizes breakpoints and extracts structural deletions from FASTQ reads against a design manifest. Tile evidence is optional. Both input modes support distribution plots and IGV tracks. `panel_geometry.py` derives slot boundaries and lengths from the panel for any shared slot count (`n_slots >= 2`).
 
+![nanopore-recomb-eval v0.5.0 algorithm architecture](architecture_v050.svg)
+
 ## Build and run
 
 From the repository root, build the C++ kernels for the current platform and install the checkout.

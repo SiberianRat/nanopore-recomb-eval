@@ -50,11 +50,16 @@ def hp_context(seq):
 
 @lru_cache(maxsize=1)
 def slot_aligner():
-    # Biopython names gaps by the sequence containing the gap. A query
-    # overhang is a gap in the target (the fragment reference).
-    return PairwiseAligner(mode="global", match_score=2, mismatch_score=-3,
-                           open_gap_score=-5, extend_gap_score=-2,
-                           target_end_gap_score=0, query_end_gap_score=-5)
+    # Query overhangs are free. Missing reference bases are penalized.
+    aligner = PairwiseAligner(mode="global", match_score=2, mismatch_score=-3,
+                              open_gap_score=-5, extend_gap_score=-2)
+    if hasattr(type(aligner), "end_insertion_score"):
+        aligner.end_insertion_score = 0
+        aligner.end_deletion_score = -5
+    else:
+        aligner.target_end_gap_score = 0
+        aligner.query_end_gap_score = -5
+    return aligner
 
 
 def alignment_features(ref, seq, qbins, semi_global=False):

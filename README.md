@@ -1,5 +1,31 @@
 # nanopore-recomb-eval
 
+安装 `python -m pip install ".[structure,report]"` 后，可从单样本原始读段生成报告。输出目录须为新目录。
+
+```sh
+recomb-analyze --manifest design.tsv --fastq reads.fastq.gz --targets targets.txt --name "样本一" --batch "批次一" --out analysis
+```
+
+报告位于 `analysis/report/`，逐读段结果与各阶段检查点保存在 `analysis/` 下。
+输入格式、模型适用范围和多样本用法见[分析与报告指南](docs/report_060.md)。
+
+Version 0.6.0 includes an offline Chinese cohort report. From the source checkout,
+install with `pip install ".[report]"` to render collected summaries, or
+`pip install ".[structure,report]"` for raw-data structural processing and reporting. Run
+`recomb-report render --out new-report sample1/summary.json sample2/summary.json`.
+See the [report guide](docs/report_060.md) for sample collection and export formats.
+
+For single-event, length-changing structural analysis, install the structural
+dependencies and run the recommended review on oriented core reads.
+
+```sh
+pip install -e ".[structure]"
+recomb-review --manifest design.tsv --fastq reads.fastq --oriented-core --structure-only --out-dir review
+```
+
+See [evidence review](docs/evidence_review.md) for input requirements, cached
+predictions and exploratory substitution analysis.
+
 Estimate how often a DNA assembly read follows an intended fragment order, how often it switches parents at each junction, and how much observed sequence error remains after accounting for sequencing noise. Design mode uses a supplied catalog. De novo mode infers parental consensuses from the input pool. The dashboard relates these estimates to all-read target abundance and sampled edit distances.
 
 ## Installation

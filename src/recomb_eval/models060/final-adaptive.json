@@ -1,0 +1,387 @@
+{
+  "version": "adaptive-q/2",
+  "path": {
+    "existing_flagged": {
+      "total": [
+        1162,
+        1035
+      ],
+      "detail": {
+        "1/Qlow": [
+          173,
+          88
+        ],
+        "0/Qlow": [
+          140,
+          114
+        ],
+        "1/Qhigh": [
+          47,
+          31
+        ],
+        "0/Q?": [
+          802,
+          802
+        ]
+      }
+    },
+    "existing_selected": {
+      "total": [
+        7297,
+        7186
+      ],
+      "detail": {
+        "0/Qlow": [
+          3434,
+          3348
+        ],
+        "0/Qhigh": [
+          3863,
+          3838
+        ]
+      }
+    },
+    "rescue": {
+      "total": [
+        396,
+        389
+      ],
+      "detail": {
+        "1/1/Qhigh": [
+          30,
+          30
+        ],
+        "1/1/Qlow": [
+          25,
+          25
+        ],
+        "1/absent/Qhigh": [
+          98,
+          98
+        ],
+        "1/absent/Qlow": [
+          29,
+          29
+        ],
+        "0/1/Qhigh": [
+          55,
+          54
+        ],
+        "0/0/Qlow": [
+          29,
+          24
+        ],
+        "0/absent/Qlow": [
+          22,
+          22
+        ],
+        "0/absent/Qhigh": [
+          55,
+          55
+        ],
+        "0/1/Qlow": [
+          42,
+          41
+        ],
+        "1/0/Qlow": [
+          8,
+          8
+        ],
+        "0/0/Qhigh": [
+          3,
+          3
+        ]
+      }
+    },
+    "existing_changed": {
+      "total": [
+        192,
+        185
+      ],
+      "detail": {
+        "0/Qlow": [
+          192,
+          185
+        ]
+      }
+    },
+    "rescue_weak": {
+      "total": [
+        143,
+        88
+      ],
+      "detail": {
+        "0/absent/Qhigh": [
+          57,
+          51
+        ],
+        "0/absent/Qlow": [
+          29,
+          29
+        ],
+        "0/1/Qhigh": [
+          48,
+          6
+        ],
+        "0/1/Qlow": [
+          9,
+          2
+        ]
+      }
+    }
+  },
+  "exact": {
+    "existing_flagged/single": {
+      "total": [
+        23,
+        5
+      ],
+      "detail": {
+        "0/Qlow": [
+          20,
+          5
+        ],
+        "0/Qhigh": [
+          3,
+          0
+        ]
+      }
+    },
+    "existing_selected/two_three": {
+      "total": [
+        2701,
+        1122
+      ],
+      "detail": {
+        "0/Qlow": [
+          1209,
+          532
+        ],
+        "0/Qhigh": [
+          1492,
+          590
+        ]
+      }
+    },
+    "existing_flagged/two_three": {
+      "total": [
+        111,
+        21
+      ],
+      "detail": {
+        "0/Qlow": [
+          100,
+          21
+        ],
+        "0/Qhigh": [
+          11,
+          0
+        ]
+      }
+    },
+    "existing_flagged/wide": {
+      "total": [
+        226,
+        22
+      ],
+      "detail": {
+        "0/Qlow": [
+          193,
+          21
+        ],
+        "0/Qhigh": [
+          33,
+          1
+        ]
+      }
+    },
+    "existing_selected/wide": {
+      "total": [
+        2799,
+        519
+      ],
+      "detail": {
+        "0/Qhigh": [
+          1299,
+          211
+        ],
+        "0/Qlow": [
+          1500,
+          308
+        ]
+      }
+    },
+    "existing_selected/single": {
+      "total": [
+        1797,
+        1665
+      ],
+      "detail": {
+        "0/Qhigh": [
+          1072,
+          1040
+        ],
+        "0/Qlow": [
+          725,
+          625
+        ]
+      }
+    },
+    "rescue/two_three": {
+      "total": [
+        146,
+        67
+      ],
+      "detail": {
+        "1/Qhigh": [
+          88,
+          40
+        ],
+        "1/Qlow": [
+          50,
+          22
+        ],
+        "0/Qlow": [
+          8,
+          5
+        ]
+      }
+    },
+    "existing_changed/two_three": {
+      "total": [
+        73,
+        37
+      ],
+      "detail": {
+        "1/Qlow": [
+          73,
+          37
+        ]
+      }
+    },
+    "rescue_weak/single": {
+      "total": [
+        82,
+        52
+      ],
+      "detail": {
+        "1/Qhigh": [
+          59,
+          35
+        ],
+        "1/Qlow": [
+          23,
+          17
+        ]
+      }
+    },
+    "existing_changed/single": {
+      "total": [
+        105,
+        93
+      ],
+      "detail": {
+        "1/Qlow": [
+          105,
+          93
+        ]
+      }
+    },
+    "rescue/single": {
+      "total": [
+        219,
+        208
+      ],
+      "detail": {
+        "1/Qhigh": [
+          141,
+          140
+        ],
+        "1/Qlow": [
+          78,
+          68
+        ]
+      }
+    },
+    "rescue_weak/two_three": {
+      "total": [
+        53,
+        14
+      ],
+      "detail": {
+        "1/Qhigh": [
+          41,
+          11
+        ],
+        "1/Qlow": [
+          10,
+          2
+        ],
+        "0/Qlow": [
+          1,
+          0
+        ],
+        "0/Qhigh": [
+          1,
+          1
+        ]
+      }
+    },
+    "rescue/wide": {
+      "total": [
+        31,
+        12
+      ],
+      "detail": {
+        "0/Qlow": [
+          18,
+          5
+        ],
+        "1/Qhigh": [
+          9,
+          5
+        ],
+        "0/Qhigh": [
+          3,
+          1
+        ],
+        "1/Qlow": [
+          1,
+          1
+        ]
+      }
+    },
+    "existing_changed/wide": {
+      "total": [
+        14,
+        5
+      ],
+      "detail": {
+        "1/Qlow": [
+          14,
+          5
+        ]
+      }
+    },
+    "rescue_weak/wide": {
+      "total": [
+        8,
+        0
+      ],
+      "detail": {
+        "1/Qhigh": [
+          4,
+          0
+        ],
+        "0/Qlow": [
+          2,
+          0
+        ],
+        "1/Qlow": [
+          2,
+          0
+        ]
+      }
+    }
+  }
+}

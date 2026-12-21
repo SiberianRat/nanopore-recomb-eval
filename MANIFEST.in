@@ -3,6 +3,10 @@ global-exclude *
 
 include LICENSE MANIFEST.in README.md pyproject.toml
 include src/recomb_eval/*.py
+include src/recomb_eval/models060/*.json
+include docs/report_060.md docs/synthesis_report.md docs/evidence_review.md
+include scripts/build_native.py scripts/benchmark_fragments.py scripts/benchmark_short.py scripts/benchmark_structure.py
+include tests/test_report_distribution.py tests/test_report_data.py tests/test_cohort_report.py tests/test_report_plots.py tests/test_report_run.py
 include scripts/run_recomb_eval.py scripts/plot_assembly_dashboard.py
 include scripts/mosaic_checks.py scripts/mosaic_study.py scripts/mosaic_outputs.py
 include scripts/mosaic_generate.py scripts/mosaic_stats.py
